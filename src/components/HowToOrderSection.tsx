@@ -163,6 +163,15 @@ export default function HowToOrderSection({
     PACKAGING_OPTIONS.find((p) => p.id === effectivePackaging) ??
     PACKAGING_OPTIONS[0];
 
+  const effectiveMealSession: OrderMealSession =
+    !activeTier.supportsLunchAndDinner &&
+    selectedMealSession === 'Lunch & Dinner'
+      ? 'Lunch'
+      : selectedMealSession;
+  const availableDeliveryWindows = activeTier.supportsLunchAndDinner
+    ? DELIVERY_TIME_WINDOWS
+    : DELIVERY_TIME_WINDOWS.filter((win) => win.id !== 'Lunch & Dinner');
+
   const unitPrice = activePackage[effectivePackaging][selectedTierId];
   const totalPrice = unitPrice * portions;
 
@@ -171,7 +180,7 @@ export default function HowToOrderSection({
     packagingLabel: activePackagingInfo.label,
     tierLabel: activeTier.label,
     tierSublabel: activeTier.sublabel,
-    mealSession: selectedMealSession,
+    mealSession: effectiveMealSession,
     portions,
     totalPrice,
   });
@@ -573,8 +582,11 @@ export default function HowToOrderSection({
                     </div>
 
                     <div className="space-y-2.5">
-                      {DELIVERY_TIME_WINDOWS.map((win) => {
-                        const isSelected = selectedMealSession === win.id;
+                      {availableDeliveryWindows.map((win) => {
+                        const isSelected = effectiveMealSession === win.id;
+                        const sessionLabel = !activeTier.supportsLunchAndDinner
+                          ? `${win.label} Only`
+                          : win.label;
                         return (
                           <motion.button
                             key={win.id}
@@ -589,7 +601,7 @@ export default function HowToOrderSection({
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-semibold">
-                                {win.label}
+                                {sessionLabel}
                               </span>
                               <span
                                 className={`font-mono text-[11px] font-semibold tabular-nums ${
@@ -656,7 +668,7 @@ export default function HowToOrderSection({
                           </strong>{' '}
                           · Sesi:{' '}
                           <strong className="text-[#9EFF4D]">
-                            {selectedMealSession}
+                            {effectiveMealSession}
                           </strong>
                         </p>
                         <p>

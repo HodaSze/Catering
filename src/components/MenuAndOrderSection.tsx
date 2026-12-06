@@ -302,6 +302,25 @@ export default function MenuAndOrderSection({
   const activeTier =
     PRICELIST_TIERS.find((t) => t.id === selectedTierId) ?? PRICELIST_TIERS[0];
 
+  const effectiveMealSession: OrderMealSession =
+    !activeTier.supportsLunchAndDinner &&
+    selectedMealSession === 'Lunch & Dinner'
+      ? 'Lunch'
+      : selectedMealSession;
+
+  const availableDeliveryWindows = activeTier.supportsLunchAndDinner
+    ? DELIVERY_TIME_WINDOWS
+    : DELIVERY_TIME_WINDOWS.filter((win) => win.id !== 'Lunch & Dinner');
+
+  useEffect(() => {
+    if (
+      !activeTier.supportsLunchAndDinner &&
+      selectedMealSession === 'Lunch & Dinner'
+    ) {
+      setSelectedMealSession('Lunch');
+    }
+  }, [activeTier.supportsLunchAndDinner, selectedMealSession]);
+
   const effectivePackaging: PackagingType =
     !activeTier.supportsReusable && selectedPackaging === 'reusable'
       ? 'disposable'
@@ -316,7 +335,7 @@ export default function MenuAndOrderSection({
     packagingLabel: activePackagingInfo.label,
     tierLabel: activeTier.label,
     tierSublabel: activeTier.sublabel,
-    mealSession: selectedMealSession,
+    mealSession: effectiveMealSession,
     portions,
     totalPrice: totalOrderPrice,
     selectedMenusCount: selectedMenuIds.length,
@@ -1129,7 +1148,7 @@ export default function MenuAndOrderSection({
         onSelectPackage={setSelectedPackageId}
         selectedPackaging={effectivePackaging}
         selectedTierId={selectedTierId}
-        selectedMealSession={selectedMealSession}
+        selectedMealSession={effectiveMealSession}
         onChangeMealSession={setSelectedMealSession}
         portions={portions}
         onNavigateToSection={(sectionId) => {
@@ -1316,14 +1335,31 @@ export default function MenuAndOrderSection({
                   </div>
                 </motion.div>
 
-                {/* Meal Session Selector: Lunch / Dinner / Lunch & Dinner */}
+                {/* Meal Session Selector: Lunch / Dinner / Lunch & Dinner (Harian 1 & 5x Makan only allow Lunch or Dinner) */}
                 <motion.div {...elementInProps(0.2, 12)}>
-                  <span className="block text-xs font-medium text-neutral-700 mb-2">
-                    Pilih Sesi Antar (Lunch / Dinner)
-                  </span>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    {DELIVERY_TIME_WINDOWS.map((win) => {
-                      const active = selectedMealSession === win.id;
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <span className="text-xs font-medium text-neutral-700">
+                      Pilih Sesi Antar (Lunch / Dinner)
+                    </span>
+                    {!activeTier.supportsLunchAndDinner && (
+                      <span className="text-[11px] text-neutral-500">
+                        Durasi {activeTier.label}: Lunch only atau Dinner only
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className={`grid grid-cols-1 gap-2 ${
+                      availableDeliveryWindows.length === 2
+                        ? 'sm:grid-cols-2'
+                        : 'sm:grid-cols-3'
+                    }`}
+                  >
+                    {availableDeliveryWindows.map((win) => {
+                      const active = effectiveMealSession === win.id;
+                      const sessionLabel =
+                        !activeTier.supportsLunchAndDinner
+                          ? `${win.label} Only`
+                          : win.label;
                       return (
                         <motion.button
                           key={win.id}
@@ -1337,7 +1373,7 @@ export default function MenuAndOrderSection({
                           }`}
                         >
                           <span className="block text-xs font-semibold">
-                            {win.label}
+                            {sessionLabel}
                           </span>
                           <span
                             className={`block font-mono text-[11px] mt-0.5 tabular-nums ${
@@ -1515,7 +1551,7 @@ export default function MenuAndOrderSection({
               packageName={activePackage.name}
               packagingLabel={activePackagingInfo.label}
               tierLabel={activeTier.label}
-              mealSession={selectedMealSession}
+              mealSession={effectiveMealSession}
               portions={portions}
               totalOrderPrice={totalOrderPrice}
               customerName={customerName}

@@ -75,15 +75,16 @@ export interface PricelistTierMeta {
   sublabel: string;
   mealCount: number;
   supportsReusable: boolean;
+  supportsLunchAndDinner: boolean;
 }
 
 export const PRICELIST_TIERS: PricelistTierMeta[] = [
-  { id: 'harian1', label: 'Harian 1', sublabel: '1x antar', mealCount: 1, supportsReusable: false },
-  { id: 'harian2', label: 'Harian 2', sublabel: '2x antar', mealCount: 2, supportsReusable: false },
-  { id: 'makan5', label: '5x Makan', sublabel: '5 sesi makan', mealCount: 5, supportsReusable: true },
-  { id: 'makan10', label: '10x Makan', sublabel: '10 sesi makan', mealCount: 10, supportsReusable: true },
-  { id: 'makan20', label: '20x Makan', sublabel: '20 sesi makan', mealCount: 20, supportsReusable: true },
-  { id: 'makan40', label: '40x Makan', sublabel: '40 sesi makan', mealCount: 40, supportsReusable: true },
+  { id: 'harian1', label: 'Harian 1', sublabel: '1x antar', mealCount: 1, supportsReusable: false, supportsLunchAndDinner: false },
+  { id: 'harian2', label: 'Harian 2', sublabel: '2x antar', mealCount: 2, supportsReusable: false, supportsLunchAndDinner: true },
+  { id: 'makan5', label: '5x Makan', sublabel: '5 sesi makan', mealCount: 5, supportsReusable: true, supportsLunchAndDinner: false },
+  { id: 'makan10', label: '10x Makan', sublabel: '10 sesi makan', mealCount: 10, supportsReusable: true, supportsLunchAndDinner: true },
+  { id: 'makan20', label: '20x Makan', sublabel: '20 sesi makan', mealCount: 20, supportsReusable: true, supportsLunchAndDinner: true },
+  { id: 'makan40', label: '40x Makan', sublabel: '40 sesi makan', mealCount: 40, supportsReusable: true, supportsLunchAndDinner: true },
 ];
 
 export const PACKAGING_OPTIONS: {
@@ -773,10 +774,11 @@ export const CATERING_FAQS: FaqItem[] = [
     category: 'Pengantaran & Kemasan',
     question: 'Pukul berapa jadwal pengantaran sesi Lunch dan Dinner?',
     answer:
-      'Tim kurir kami mengantar tepat waktu dalam dua jendela pengantaran harian agar makanan tiba dalam kondisi hangat dan segar.',
+      'Tim kurir kami mengantar dalam dua jendela pengantaran harian agar makanan tiba dalam kondisi hangat dan segar. Pengantaran berjalan sesuai rute driver sehingga tidak bisa request jam pengantaran khusus.',
     highlights: [
       'Catering Lunch diantar pukul 10.00 – 13.00 WIB',
       'Catering Dinner diantar pukul 16.00 – 19.00 WIB',
+      'Tidak bisa request jam pengantaran, driver OTW sesuai rute',
     ],
     ctaLabel: 'Lihat Simulasi Pengantaran',
     targetSection: 'cara-pesan',
@@ -790,6 +792,7 @@ export const CATERING_FAQS: FaqItem[] = [
     highlights: [
       'Paket Harian 1 (1x antar) & Harian 2 (2x antar) khusus kemasan Disposable',
       'Box Reusable tersedia mulai paket 5x, 10x, 20x, hingga 40x Makan',
+      'Box Reusable dikembalikan dalam keadaan bersih di pengantaran selanjutnya',
     ],
     ctaLabel: 'Bandingkan Harga di Pricelist',
     targetSection: 'paket',
@@ -825,7 +828,7 @@ export const CATERING_FAQS: FaqItem[] = [
     category: 'Menu & Paket',
     question: 'Bagaimana cara memilih paket yang paling cocok untuk kebutuhan saya?',
     answer:
-      'Daily Catering Jogja menyediakan 7 pilihan paket yang dapat disesuaikan dengan porsi dan tujuan harian Anda: Reguler untuk harian seimbang, Funsize untuk porsi ringkas, Bigsize untuk porsi ekstra, Fampack untuk keluarga (3–4 pax), serta Diet, Funhealthy, dan Freshealthy untuk gaya hidup sehat.',
+      'Daily Catering Jogja menyediakan 7 pilihan paket yang dapat disesuaikan dengan porsi dan tujuan harian Anda: Reguler untuk harian seimbang, Funsize untuk porsi ringkas, Bigsize untuk porsi ekstra, Fampack untuk paket lauk tanpa nasi, serta Diet, Funhealthy, dan Freshealthy untuk gaya hidup sehat.',
     highlights: [
       'Klik "Lihat Pricelist" di tiap kartu paket untuk rincian harga lengkap',
       'Tersedia pilihan Harian 1 hingga langganan 40x Makan',
@@ -838,9 +841,10 @@ export const CATERING_FAQS: FaqItem[] = [
     category: 'Pemesanan WA',
     question: 'Bagaimana jika ada hari saya sedang ke luar kota atau ingin skip makan?',
     answer:
-      'Kuota langganan Anda (5x, 10x, 20x, atau 40x Makan) sangat fleksibel. Anda dapat menginformasikan jeda atau penggeseran jadwal kirim kepada admin melalui WhatsApp sebelum dapur mulai memproduksi sesi tersebut.',
+      'Kuota langganan Anda (5x, 10x, 20x, atau 40x Makan) sangat fleksibel. Untuk ketentuan skip catering dan deposit, Anda dapat mengonfirmasi ke admin melalui WhatsApp maksimal H-1 sebelum jam 20.00.',
     highlights: [
-      'Sisa kuota makan tidak hangus jika dikonfirmasi sebelumnya',
+      'Ketentuan skip catering dan deposit bisa konfirmasi ke admin maksimal H-1 sebelum jam 20.00',
+      'Sisa kuota makan tidak hangus jika dikonfirmasi sebelum batas waktu',
       'Bisa ubah alamat kirim sementara di area Yogyakarta',
     ],
     ctaLabel: 'Hubungi Admin via WhatsApp',
