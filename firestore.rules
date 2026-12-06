@@ -1,0 +1,366 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core identity & validation primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 180 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function emailToId(email) {
+      return email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function hasVerifiedEmailInvite() {
+      return request.auth.token.email is string &&
+        request.auth.token.email.size() >= 3 &&
+        request.auth.token.email.size() <= 180 &&
+        exists(/databases/$(database)/documents/admin_invites/$(emailToId(request.auth.token.email))) &&
+        get(/databases/$(database)/documents/admin_invites/$(emailToId(request.auth.token.email))).data.email == request.auth.token.email.lower();
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        (request.auth.token.email is string && request.auth.token.email.lower() == 'nchuda123@gmail.com') ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        hasVerifiedEmailInvite()
+      );
+    }
+
+    function isValidWeeklyMenu(data, menuId) {
+      return data.keys().hasAll([
+          'id',
+          'packageId',
+          'day',
+          'session',
+          'name',
+          'description',
+          'note',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'packageId',
+          'day',
+          'session',
+          'name',
+          'description',
+          'note',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id == menuId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 64 &&
+        data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.packageId is string &&
+        data.packageId.size() <= 32 &&
+        data.packageId in ['reguler', 'funsize', 'bigsize', 'fampack', 'diet', 'funhealthy', 'freshealthy'] &&
+        data.day is string &&
+        data.day.size() <= 16 &&
+        data.day in ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat'] &&
+        data.session is string &&
+        data.session.size() <= 16 &&
+        data.session in ['Lunch', 'Dinner'] &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 120 &&
+        data.description is string &&
+        data.description.size() >= 1 &&
+        data.description.size() <= 500 &&
+        data.note is string &&
+        data.note.size() <= 160 &&
+        data.updatedBy is string &&
+        data.updatedBy.size() >= 1 &&
+        data.updatedBy.size() <= 128 &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTierPrices(prices) {
+      return prices is map &&
+        prices.keys().hasAll(['harian1', 'harian2', 'makan5', 'makan10', 'makan20', 'makan40']) &&
+        prices.keys().hasOnly(['harian1', 'harian2', 'makan5', 'makan10', 'makan20', 'makan40']) &&
+        prices.harian1 is int && prices.harian1 >= 0 && prices.harian1 <= 100000000 &&
+        prices.harian2 is int && prices.harian2 >= 0 && prices.harian2 <= 100000000 &&
+        prices.makan5 is int && prices.makan5 >= 0 && prices.makan5 <= 100000000 &&
+        prices.makan10 is int && prices.makan10 >= 0 && prices.makan10 <= 100000000 &&
+        prices.makan20 is int && prices.makan20 >= 0 && prices.makan20 <= 100000000 &&
+        prices.makan40 is int && prices.makan40 >= 0 && prices.makan40 <= 100000000;
+    }
+
+    function isValidPackagePricelist(data, packageId) {
+      return data.keys().hasAll([
+          'id',
+          'tagline',
+          'summary',
+          'image',
+          'reusable',
+          'disposable',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'tagline',
+          'summary',
+          'image',
+          'reusable',
+          'disposable',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id == packageId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 32 &&
+        data.id in ['reguler', 'funsize', 'bigsize', 'fampack', 'diet', 'funhealthy', 'freshealthy'] &&
+        data.tagline is string &&
+        data.tagline.size() >= 1 &&
+        data.tagline.size() <= 80 &&
+        data.summary is string &&
+        data.summary.size() >= 1 &&
+        data.summary.size() <= 300 &&
+        data.image is string &&
+        data.image.size() <= 500 &&
+        isValidTierPrices(data.reusable) &&
+        isValidTierPrices(data.disposable) &&
+        data.updatedBy is string &&
+        data.updatedBy.size() >= 1 &&
+        data.updatedBy.size() <= 128 &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFoodGalleryVideo(data, videoId) {
+      return data.keys().hasAll([
+          'id',
+          'title',
+          'caption',
+          'category',
+          'duration',
+          'packageTag',
+          'videoUrl',
+          'thumbnailUrl',
+          'sortOrder',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'title',
+          'caption',
+          'category',
+          'duration',
+          'packageTag',
+          'videoUrl',
+          'thumbnailUrl',
+          'sortOrder',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string &&
+        data.id == videoId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 64 &&
+        data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 100 &&
+        data.caption is string &&
+        data.caption.size() >= 1 &&
+        data.caption.size() <= 240 &&
+        data.category is string &&
+        data.category.size() <= 32 &&
+        data.category in ['Menu Harian', 'Proses Masak', 'Packing Higienis', 'Pengantaran'] &&
+        data.duration is string &&
+        data.duration.size() >= 1 &&
+        data.duration.size() <= 16 &&
+        data.packageTag is string &&
+        data.packageTag.size() <= 40 &&
+        data.videoUrl is string &&
+        data.videoUrl.size() <= 500 &&
+        data.thumbnailUrl is string &&
+        data.thumbnailUrl.size() <= 500 &&
+        data.sortOrder is int &&
+        data.sortOrder >= 0 &&
+        data.sortOrder <= 9999 &&
+        data.updatedBy is string &&
+        data.updatedBy.size() >= 1 &&
+        data.updatedBy.size() <= 128 &&
+        data.updatedBy == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminDoc(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'addedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'addedBy', 'createdAt']) &&
+        data.uid is string &&
+        data.uid == adminUid &&
+        data.uid.size() >= 1 &&
+        data.uid.size() <= 128 &&
+        data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 180 &&
+        data.addedBy is string &&
+        data.addedBy.size() >= 1 &&
+        data.addedBy.size() <= 128 &&
+        data.addedBy == request.auth.uid &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminInvite(data, inviteId) {
+      return data.keys().hasAll(['id', 'email', 'addedBy', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'email', 'addedBy', 'createdAt']) &&
+        data.id is string &&
+        data.id == inviteId &&
+        data.id.size() >= 1 &&
+        data.id.size() <= 180 &&
+        data.id.matches('^[a-z0-9_]+$') &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 180 &&
+        data.email == data.email.lower() &&
+        data.id == emailToId(data.email) &&
+        data.addedBy is string &&
+        data.addedBy.size() >= 1 &&
+        data.addedBy.size() <= 128 &&
+        data.addedBy == request.auth.uid &&
+        data.createdAt is timestamp;
+    }
+
+    // Publicly readable menu catalog; mutations restricted strictly to verified Admins/Authors
+    match /weekly_menus/{menuId} {
+      allow get: if isValidId(menuId);
+      allow list: if true;
+
+      allow create: if isAdmin() &&
+        isValidId(menuId) &&
+        isValidWeeklyMenu(incoming(), menuId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(menuId) &&
+        isValidWeeklyMenu(incoming(), menuId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'note', 'updatedBy', 'updatedAt']) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().id == existing().id &&
+        incoming().packageId == existing().packageId &&
+        incoming().day == existing().day &&
+        incoming().session == existing().session &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(menuId);
+    }
+
+    // Publicly readable package pricelists; mutations restricted strictly to verified Admins/Authors
+    match /package_pricelists/{packageId} {
+      allow get: if isValidId(packageId);
+      allow list: if true;
+
+      allow create: if isAdmin() &&
+        isValidId(packageId) &&
+        isValidPackagePricelist(incoming(), packageId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(packageId) &&
+        isValidPackagePricelist(incoming(), packageId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['tagline', 'summary', 'image', 'reusable', 'disposable', 'updatedBy', 'updatedAt']) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(packageId);
+    }
+
+    // Publicly readable food gallery videos; mutations restricted strictly to verified Admins/Authors
+    match /food_gallery_videos/{videoId} {
+      allow get: if isValidId(videoId);
+      allow list: if true;
+
+      allow create: if isAdmin() &&
+        isValidId(videoId) &&
+        isValidFoodGalleryVideo(incoming(), videoId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isAdmin() &&
+        isValidId(videoId) &&
+        isValidFoodGalleryVideo(incoming(), videoId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'caption', 'category', 'duration', 'packageTag', 'videoUrl', 'thumbnailUrl', 'sortOrder', 'updatedBy', 'updatedAt']) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(videoId);
+    }
+
+    // Admin registry by UID: users can only read their own record; only existing Admins can list or modify
+    match /admins/{adminUid} {
+      allow get: if (isVerifiedUser() && request.auth.uid == adminUid && isValidId(adminUid)) || (isAdmin() && isValidId(adminUid));
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminDoc(incoming(), adminUid) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isAdmin() && isValidId(adminUid);
+    }
+
+    // Admin registry by verified email: verified users can only probe their own normalized email key; only Admins can list/add/remove
+    match /admin_invites/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        (isVerifiedUser() && request.auth.token.email is string && inviteId == emailToId(request.auth.token.email)) ||
+        isAdmin()
+      );
+      allow list: if isAdmin();
+
+      allow create: if isAdmin() &&
+        isValidId(inviteId) &&
+        isValidAdminInvite(incoming(), inviteId) &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isAdmin() && isValidId(inviteId);
+    }
+  }
+}

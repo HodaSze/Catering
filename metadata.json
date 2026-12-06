@@ -1,0 +1,8 @@
+{
+  "name": "Daily Catering Jogja",
+  "description": "Catering harian sehat, higienis, dan praktis di Yogyakarta dengan menu berganti setiap hari .",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
