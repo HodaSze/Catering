@@ -17,6 +17,7 @@ import {
   addAdminByEmail,
   fetchAdminInvites,
   fetchAdminsList,
+  formatReadableFirebaseError,
   removeAdminInvite,
   removeAdminRecord,
 } from '../firebase';
@@ -31,6 +32,7 @@ interface AdminAuthModalProps {
   onSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onOpenMenuEditor: () => void;
+  onNavigateSection?: (sectionId: string) => void;
 }
 
 export default function AdminAuthModal({
@@ -43,6 +45,7 @@ export default function AdminAuthModal({
   onSignIn,
   onSignOut,
   onOpenMenuEditor,
+  onNavigateSection,
 }: AdminAuthModalProps) {
   const [invites, setInvites] = useState<AdminInviteRecord[]>([]);
   const [legacyAdmins, setLegacyAdmins] = useState<AdminRecord[]>([]);
@@ -53,6 +56,17 @@ export default function AdminAuthModal({
     null
   );
   const [submittingAdmin, setSubmittingAdmin] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   useEffect(() => {
     if (!isOpen || !isAdmin) return;
@@ -69,9 +83,10 @@ export default function AdminAuthModal({
       .catch((err) => {
         if (!cancelled) {
           setAdminActionError(
-            err instanceof Error
-              ? err.message
-              : 'Gagal memuat daftar admin tambahan.'
+            formatReadableFirebaseError(
+              err,
+              'Gagal memuat daftar admin tambahan.'
+            )
           );
         }
       })
@@ -98,7 +113,7 @@ export default function AdminAuthModal({
       setTimeout(() => setAdminActionSuccess(null), 2500);
     } catch (err) {
       setAdminActionError(
-        err instanceof Error ? err.message : 'Gagal mendaftarkan email admin.'
+        formatReadableFirebaseError(err, 'Gagal mendaftarkan email admin.')
       );
     } finally {
       setSubmittingAdmin(false);
@@ -113,7 +128,7 @@ export default function AdminAuthModal({
       setInvites((prev) => prev.filter((item) => item.id !== inviteId));
     } catch (err) {
       setAdminActionError(
-        err instanceof Error ? err.message : 'Gagal menghapus akses admin.'
+        formatReadableFirebaseError(err, 'Gagal menghapus akses admin.')
       );
     }
   };
@@ -126,7 +141,7 @@ export default function AdminAuthModal({
       setLegacyAdmins((prev) => prev.filter((item) => item.uid !== targetUid));
     } catch (err) {
       setAdminActionError(
-        err instanceof Error ? err.message : 'Gagal menghapus akses admin.'
+        formatReadableFirebaseError(err, 'Gagal menghapus akses admin.')
       );
     }
   };
@@ -208,18 +223,42 @@ export default function AdminAuthModal({
                 <div className="space-y-4">
                   <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-1.5">
                     <p className="text-xs font-semibold text-amber-900">
-                      Email Belum Terdaftar Sebagai Admin
+                      {!user.emailVerified
+                        ? 'Email Google Belum Terverifikasi'
+                        : 'Email Belum Terdaftar Sebagai Admin'}
                     </p>
                     <p className="text-xs text-amber-800 leading-relaxed">
-                      Akun{' '}
-                      <span className="font-semibold">
-                        {user.email ?? 'Google'}
-                      </span>{' '}
-                      belum memiliki izin mengedit menu. Minta admin utama (
-                      {PRIMARY_ADMIN_EMAIL}) mendaftarkan alamat email ini di
-                      portal admin.
+                      {!user.emailVerified ? (
+                        <>
+                          Akun{' '}
+                          <span className="font-semibold">
+                            {user.email ?? 'Google'}
+                          </span>{' '}
+                          belum memiliki status email terverifikasi. Gunakan
+                          akun Google terverifikasi untuk masuk sebagai admin.
+                        </>
+                      ) : (
+                        <>
+                          Akun{' '}
+                          <span className="font-semibold">
+                            {user.email ?? 'Google'}
+                          </span>{' '}
+                          belum memiliki izin mengedit konten. Masuk dengan
+                          akun admin utama ({PRIMARY_ADMIN_EMAIL}) atau minta
+                          admin utama mendaftarkan email ini.
+                        </>
+                      )}
                     </p>
                   </div>
+
+                  {authError && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5"
+                    >
+                      {authError}
+                    </p>
+                  )}
 
                   <div className="flex items-center gap-2">
                     <button
@@ -236,7 +275,7 @@ export default function AdminAuthModal({
                       onClick={() => void onSignIn()}
                       className="flex-1 py-2.5 px-4 rounded-xl bg-[#0D1917] text-[#9EFF4D] text-xs font-semibold hover:bg-[#192C28] cursor-pointer"
                     >
-                      Ganti Akun Google
+                      {authLoading ? 'Memproses...' : 'Ganti Akun Google'}
                     </button>
                   </div>
                 </div>
@@ -265,14 +304,43 @@ export default function AdminAuthModal({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={onOpenMenuEditor}
-                    className="w-full py-3 px-4 rounded-xl bg-[#0D1917] text-[#9EFF4D] text-xs font-semibold hover:bg-[#192C28] transition-colors flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    <PencilLine className="w-3.5 h-3.5" />
-                    <span>Buka Editor Menu Minggu Ini</span>
-                  </button>
+                  {authError && (
+                    <p
+                      role="alert"
+                      className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5"
+                    >
+                      {authError}
+                    </p>
+                  )}
+
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={onOpenMenuEditor}
+                      className="w-full py-3 px-4 rounded-xl bg-[#0D1917] text-[#9EFF4D] text-xs font-semibold hover:bg-[#192C28] transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <PencilLine className="w-3.5 h-3.5" />
+                      <span>Buka Editor Menu Minggu Ini</span>
+                    </button>
+                    {onNavigateSection && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onNavigateSection('paket')}
+                          className="py-2 px-3 rounded-xl border border-neutral-200 bg-white hover:border-neutral-300 text-xs font-medium text-[#0D1917] transition-colors cursor-pointer"
+                        >
+                          Edit Pricelist Paket
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onNavigateSection('galeri')}
+                          className="py-2 px-3 rounded-xl border border-neutral-200 bg-white hover:border-neutral-300 text-xs font-medium text-[#0D1917] transition-colors cursor-pointer"
+                        >
+                          Kelola Galeri Video
+                        </button>
+                      </div>
+                    )}
+                  </div>
 
                   {/* Email-Only Admin Registry */}
                   <div className="pt-4 border-t border-neutral-100 space-y-3">

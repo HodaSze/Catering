@@ -33,6 +33,11 @@ import {
   WeekdayName,
   WeeklyMenuEntry,
 } from './data/cateringData';
+import {
+  MAX_REALPICT_IMAGE_LENGTH,
+  isSafeImagePathOrUrl,
+  normalizeRealpictUrl,
+} from './lib/imageUtils';
 
 const app = initializeApp(firebaseConfig);
 
@@ -51,7 +56,32 @@ function createFirestoreClient() {
 export const db = createFirestoreClient();
 export const auth = getAuth(app);
 
-export const PRIMARY_ADMIN_EMAIL = 'nchuda123@gmail.com';
+export const PRIMARY_ADMIN_EMAIL = 'dailycateringjogja@gmail.com';
+
+export function formatReadableFirebaseError(
+  error: unknown,
+  fallbackMessage: string
+): string {
+  if (!(error instanceof Error)) {
+    return fallbackMessage;
+  }
+  try {
+    const parsed = JSON.parse(error.message) as { error?: string };
+    if (parsed?.error) {
+      const lower = parsed.error.toLowerCase();
+      if (lower.includes('permission') || lower.includes('insufficient')) {
+        return 'Akses ditolak oleh aturan keamanan database. Pastikan akun Anda terdaftar sebagai Admin atau aturan Firestore sudah dideploy.';
+      }
+      if (lower.includes('offline') || lower.includes('unavailable')) {
+        return 'Koneksi ke server database terputus. Periksa internet Anda lalu coba lagi.';
+      }
+      return parsed.error;
+    }
+  } catch {
+    // Plain error message
+  }
+  return error.message || fallbackMessage;
+}
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -317,17 +347,6 @@ export interface PackagePricelistOverride {
   disposable: TierPriceMap;
 }
 
-function isSafeImagePathOrUrl(value: string): boolean {
-  if (!value) return true;
-  if (value.startsWith('/')) return true;
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
-}
-
 function parseTierPrices(raw: unknown): TierPriceMap | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const obj = raw as Record<string, unknown>;
@@ -363,12 +382,15 @@ export async function fetchPackagePricelistOverrides(): Promise<
         const reusable = parseTierPrices(data.reusable);
         const disposable = parseTierPrices(data.disposable);
         const rawImage = typeof data.image === 'string' ? data.image.trim() : '';
+        const safeImage = isSafeImagePathOrUrl(rawImage)
+          ? normalizeRealpictUrl(rawImage)
+          : '';
         if (reusable && disposable) {
           overrides.push({
             id: data.id as CateringPackageId,
             tagline: data.tagline,
             summary: data.summary,
-            image: isSafeImagePathOrUrl(rawImage) ? rawImage : '',
+            image: safeImage,
             reusable,
             disposable,
           });
@@ -407,16 +429,20 @@ export async function savePackagePricelistOverride(
 
   const sanitizedTagline = clampString(pkg.tagline, 80);
   const sanitizedSummary = clampString(pkg.summary, 300);
-  const sanitizedImage = clampString(pkg.image ?? '', 500);
+  const rawImageInput = clampString(
+    pkg.image ?? '',
+    MAX_REALPICT_IMAGE_LENGTH
+  );
 
   if (!sanitizedTagline || !sanitizedSummary) {
     throw new Error('Tagline dan keterangan paket tidak boleh kosong.');
   }
-  if (!isSafeImagePathOrUrl(sanitizedImage)) {
+  if (!isSafeImagePathOrUrl(rawImageInput)) {
     throw new Error(
-      'URL/path foto harus diawali "/", "https://", atau dikosongkan.'
+      'Foto harus berupa gambar valid, path "/", atau URL "https://".'
     );
   }
+  const sanitizedImage = normalizeRealpictUrl(rawImageInput);
 
   const reusable = clampPriceMap(pkg.reusable);
   const disposable = clampPriceMap(pkg.disposable);
@@ -486,6 +512,20 @@ const VALID_VIDEO_CATEGORIES = new Set<VideoGalleryCategory>(
   VIDEO_GALLERY_CATEGORIES
 );
 
+function normalizeVideoCategory(
+  rawCategory: string,
+  rawPackageTag: string
+): VideoGalleryCategory {
+  if (VALID_VIDEO_CATEGORIES.has(rawCategory as VideoGalleryCategory)) {
+    return rawCategory as VideoGalleryCategory;
+  }
+  const tagLower = rawPackageTag.toLowerCase();
+  const matchedPkg = VIDEO_GALLERY_CATEGORIES.find((cat) =>
+    tagLower.includes(cat.toLowerCase().replace('paket ', ''))
+  );
+  return matchedPkg ?? 'Paket Reguler';
+}
+
 export async function fetchFoodGalleryVideos(): Promise<FoodGalleryVideoItem[]> {
   const collectionPath = 'food_gallery_videos';
   try {
@@ -500,11 +540,12 @@ export async function fetchFoodGalleryVideos(): Promise<FoodGalleryVideoItem[]> 
         typeof data.title === 'string' &&
         typeof data.caption === 'string' &&
         typeof data.category === 'string' &&
-        VALID_VIDEO_CATEGORIES.has(data.category as VideoGalleryCategory) &&
         typeof data.duration === 'string' &&
         typeof data.sortOrder === 'number' &&
         Number.isFinite(data.sortOrder)
       ) {
+        const rawPackageTag =
+          typeof data.packageTag === 'string' ? data.packageTag : '';
         const rawVideoUrl =
           typeof data.videoUrl === 'string' ? data.videoUrl.trim() : '';
         const rawThumbUrl =
@@ -513,10 +554,9 @@ export async function fetchFoodGalleryVideos(): Promise<FoodGalleryVideoItem[]> 
           id: data.id,
           title: data.title,
           caption: data.caption,
-          category: data.category as VideoGalleryCategory,
+          category: normalizeVideoCategory(data.category, rawPackageTag),
           duration: data.duration,
-          packageTag:
-            typeof data.packageTag === 'string' ? data.packageTag : '',
+          packageTag: rawPackageTag,
           videoUrl: isSafeImagePathOrUrl(rawVideoUrl) ? rawVideoUrl : '',
           thumbnailUrl: isSafeImagePathOrUrl(rawThumbUrl) ? rawThumbUrl : '',
           sortOrder: Math.max(0, Math.min(9999, Math.round(data.sortOrder))),
@@ -548,10 +588,13 @@ export async function saveFoodGalleryVideo(
 
   const sanitizedTitle = clampString(video.title, 100);
   const sanitizedCaption = clampString(video.caption, 240);
-  const sanitizedDuration = clampString(video.duration || '00:30', 16);
+  const sanitizedDuration = clampString(video.duration || 'Story', 16);
   const sanitizedPackageTag = clampString(video.packageTag ?? '', 40);
   const sanitizedVideoUrl = clampString(video.videoUrl ?? '', 500);
-  const sanitizedThumbUrl = clampString(video.thumbnailUrl ?? '', 500);
+  const sanitizedThumbUrl = clampString(
+    video.thumbnailUrl ?? '',
+    MAX_REALPICT_IMAGE_LENGTH
+  );
   const sanitizedSortOrder = Math.max(
     0,
     Math.min(
@@ -560,8 +603,8 @@ export async function saveFoodGalleryVideo(
     )
   );
 
-  if (!sanitizedTitle || !sanitizedCaption || !sanitizedDuration) {
-    throw new Error('Judul, deskripsi, dan durasi video tidak boleh kosong.');
+  if (!sanitizedTitle || !sanitizedCaption) {
+    throw new Error('Judul dan keterangan video tidak boleh kosong.');
   }
   if (!isSafeImagePathOrUrl(sanitizedVideoUrl)) {
     throw new Error(

@@ -488,17 +488,17 @@ const BASE_WEEKLY_BY_DAY: Record<
 
 const CARB_NOTE = '*Free pilih carb (nasi putih, nasi merah, & kentang rebus)';
 
-const PACKAGE_NOTES: Record<CateringPackageId, string> = {
+export const PACKAGE_NOTES: Record<CateringPackageId, string> = {
   reguler: CARB_NOTE,
   funsize: CARB_NOTE,
   bigsize: CARB_NOTE,
-  fampack: 'Kemasan porsi keluarga (3–4 pax)',
+  fampack: 'Paket sayur tanpa karbo',
   diet: CARB_NOTE,
   funhealthy: CARB_NOTE,
   freshealthy: CARB_NOTE,
 };
 
-const PACKAGE_TITLE_PREFIX: Record<CateringPackageId, string> = {
+export const PACKAGE_TITLE_PREFIX: Record<CateringPackageId, string> = {
   reguler: '',
   funsize: 'Funsize · ',
   bigsize: 'Bigsize · ',
@@ -507,6 +507,25 @@ const PACKAGE_TITLE_PREFIX: Record<CateringPackageId, string> = {
   funhealthy: 'Funhealthy · ',
   freshealthy: 'Freshealthy · ',
 };
+
+export function stripPackageTitlePrefix(title: string): string {
+  const trimmed = title.trim();
+  for (const prefix of Object.values(PACKAGE_TITLE_PREFIX)) {
+    if (prefix && trimmed.startsWith(prefix)) {
+      return trimmed.slice(prefix.length).trim();
+    }
+  }
+  return trimmed;
+}
+
+export function formatMenuNameForPackage(
+  rawTitle: string,
+  packageId: CateringPackageId
+): string {
+  const baseTitle = stripPackageTitlePrefix(rawTitle);
+  const prefix = PACKAGE_TITLE_PREFIX[packageId] ?? '';
+  return `${prefix}${baseTitle}`.slice(0, 120);
+}
 
 export const INITIAL_WEEKLY_MENU: WeeklyMenuEntry[] = CATERING_PACKAGES.flatMap(
   (pkg) =>
@@ -657,16 +676,22 @@ export function formatRupiah(amount: number): string {
 }
 
 export type VideoGalleryCategory =
-  | 'Menu Harian'
-  | 'Proses Masak'
-  | 'Packing Higienis'
-  | 'Pengantaran';
+  | 'Paket Reguler'
+  | 'Paket Funsize'
+  | 'Paket Bigsize'
+  | 'Paket Fampack'
+  | 'Paket Diet'
+  | 'Paket Funhealthy'
+  | 'Paket Freshealthy';
 
 export const VIDEO_GALLERY_CATEGORIES: VideoGalleryCategory[] = [
-  'Menu Harian',
-  'Proses Masak',
-  'Packing Higienis',
-  'Pengantaran',
+  'Paket Reguler',
+  'Paket Funsize',
+  'Paket Bigsize',
+  'Paket Fampack',
+  'Paket Diet',
+  'Paket Funhealthy',
+  'Paket Freshealthy',
 ];
 
 export interface FoodGalleryVideoItem {
@@ -683,52 +708,88 @@ export interface FoodGalleryVideoItem {
 
 export const INITIAL_GALLERY_VIDEOS: FoodGalleryVideoItem[] = [
   {
-    id: 'vid_ayam_bakar_madu',
-    title: 'Ayam Bakar Madu & Tumis Buncis',
+    id: 'vid_paket_reguler',
+    title: 'Menu Harian Paket Reguler — Ayam Bakar Madu',
     caption:
-      'Tampilan porsi makan siang lengkap dengan pilihan nasi putih, nasi merah, atau kentang rebus.',
-    category: 'Menu Harian',
-    duration: '00:28',
-    packageTag: 'Paket Reguler',
+      'Porsi makan harian seimbang dengan lauk utama, pelengkap, sayur, dan pilihan nasi putih, nasi merah, atau kentang.',
+    category: 'Paket Reguler',
+    duration: 'Otomatis',
+    packageTag: 'Lunch & Dinner',
     videoUrl: '',
     thumbnailUrl: '',
     sortOrder: 0,
   },
   {
-    id: 'vid_dapur_pagi_jogja',
-    title: 'Persiapan Dapur Pagi Pukul 06.30 WIB',
+    id: 'vid_paket_funsize',
+    title: 'Menu Harian Paket Funsize — Praktis & Ringkas',
     caption:
-      'Bahan segar pilihan dimasak langsung setiap hari di dapur Pogung & Gondokusuman tanpa pengawet berlebih.',
-    category: 'Proses Masak',
-    duration: '00:36',
-    packageTag: 'Fresh Harian',
+      'Porsi pas untuk aktivitas kampus dan kerja harian dengan rotasi menu Nusantara hingga Asia setiap Senin–Jumat.',
+    category: 'Paket Funsize',
+    duration: 'Otomatis',
+    packageTag: 'Porsi Ringkas',
     videoUrl: '',
     thumbnailUrl: '',
     sortOrder: 1,
   },
   {
-    id: 'vid_packing_box_higienis',
-    title: 'Packing Higienis Box Reusable & Disposable',
+    id: 'vid_paket_bigsize',
+    title: 'Menu Harian Paket Bigsize — Ekstra Protein',
     caption:
-      'Penyusunan lauk bersekat rapi dalam wadah food-grade agar tekstur dan aroma terjaga sampai tujuan.',
-    category: 'Packing Higienis',
-    duration: '00:24',
-    packageTag: 'Box Reusable',
+      'Sajian porsi besar dengan 2 lauk utama dan variasi tumisan segar untuk kebutuhan energi harian maksimal.',
+    category: 'Paket Bigsize',
+    duration: 'Otomatis',
+    packageTag: 'Double Protein',
     videoUrl: '',
     thumbnailUrl: '',
     sortOrder: 2,
   },
   {
-    id: 'vid_pengantaran_jogja',
-    title: 'Armada Antar Tepat Waktu Lunch & Dinner',
+    id: 'vid_paket_fampack',
+    title: 'Menu Harian Paket Fampack — Lauk Keluarga',
     caption:
-      'Pengiriman rutin sesi Lunch (10.00–13.00 WIB) dan Dinner (16.00–19.00 WIB) ke rumah, kos, maupun kantor.',
-    category: 'Pengantaran',
-    duration: '00:31',
-    packageTag: 'Lunch & Dinner',
+      'Paket lauk keluarga tanpa nasi untuk 3–4 orang dengan rasa rumahan higienis siap santap di rumah.',
+    category: 'Paket Fampack',
+    duration: 'Otomatis',
+    packageTag: '3–4 Porsi',
     videoUrl: '',
     thumbnailUrl: '',
     sortOrder: 3,
+  },
+  {
+    id: 'vid_paket_diet',
+    title: 'Menu Harian Paket Diet — Rendah Kalori & Minyak',
+    caption:
+      'Olahan panggang dan kukus terukur nutrisi dengan sayuran segar untuk program defisit kalori harian.',
+    category: 'Paket Diet',
+    duration: 'Otomatis',
+    packageTag: 'High Protein',
+    videoUrl: '',
+    thumbnailUrl: '',
+    sortOrder: 4,
+  },
+  {
+    id: 'vid_paket_funhealthy',
+    title: 'Menu Harian Paket Funhealthy — Rice Bowl & Jus',
+    caption:
+      'Kombinasi menu sehat rendah minyak plus Cold Pressed Juice 250ml yang segar dikirim tiap pengantaran.',
+    category: 'Paket Funhealthy',
+    duration: 'Otomatis',
+    packageTag: 'Plus Jus 250ml',
+    videoUrl: '',
+    thumbnailUrl: '',
+    sortOrder: 5,
+  },
+  {
+    id: 'vid_paket_freshealthy',
+    title: 'Menu Harian Paket Freshealthy — Salad & Jus',
+    caption:
+      'Perpaduan hidangan bersih rendah lemak, salad segar, dan Cold Pressed Juice untuk kesegaran sepanjang hari.',
+    category: 'Paket Freshealthy',
+    duration: 'Otomatis',
+    packageTag: 'Plus Salad & Jus',
+    videoUrl: '',
+    thumbnailUrl: '',
+    sortOrder: 6,
   },
 ];
 

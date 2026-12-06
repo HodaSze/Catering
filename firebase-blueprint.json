@@ -184,8 +184,8 @@
         },
         "image": {
           "type": "string",
-          "maxLength": 500,
-          "description": "Optional photo path or https URL for package realpict."
+          "maxLength": 200000,
+          "description": "Optional photo path, https URL, or compressed raster image data URL for package realpict."
         },
         "reusable": {
           "type": "object",
@@ -251,13 +251,16 @@
         "category": {
           "type": "string",
           "enum": [
-            "Menu Harian",
-            "Proses Masak",
-            "Packing Higienis",
-            "Pengantaran"
+            "Paket Reguler",
+            "Paket Funsize",
+            "Paket Bigsize",
+            "Paket Fampack",
+            "Paket Diet",
+            "Paket Funhealthy",
+            "Paket Freshealthy"
           ],
           "maxLength": 32,
-          "description": "Category filter tag for the gallery video."
+          "description": "Catering package category filter for the gallery video."
         },
         "duration": {
           "type": "string",
@@ -277,8 +280,8 @@
         },
         "thumbnailUrl": {
           "type": "string",
-          "maxLength": 500,
-          "description": "Optional poster thumbnail path or https URL."
+          "maxLength": 200000,
+          "description": "Optional poster thumbnail path, https URL, or compressed 9:16 raster data URL."
         },
         "sortOrder": {
           "type": "integer",

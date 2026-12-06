@@ -24,6 +24,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Sun,
+  Undo2,
 } from 'lucide-react';
 import {
   CateringPackageId,
@@ -42,6 +43,7 @@ import {
   WeeklyMenuEntry,
   buildWhatsAppOrderMessage,
   buildWhatsAppOrderUrl,
+  formatMenuNameForPackage,
   formatRupiah,
 } from '../data/cateringData';
 import FaqSection from './FaqSection';
@@ -72,11 +74,8 @@ interface MenuAndOrderSectionProps {
   isAdmin: boolean;
   adminEmail: string | null;
   editorOpenSignal: number;
-  onSaveDayMenu: (
-    lunchEntry: WeeklyMenuEntry,
-    dinnerEntry: WeeklyMenuEntry
-  ) => Promise<void>;
-  onResetDayMenu: (lunchId: string, dinnerId: string) => Promise<void>;
+  onSaveDayMenu: (entries: WeeklyMenuEntry[]) => Promise<void>;
+  onResetDayMenu: (menuIds: string[]) => Promise<void>;
   onSavePackagePricelist: (pkg: CateringPackageInfo) => Promise<void>;
   onResetPackagePricelist: (packageId: CateringPackageId) => Promise<void>;
   onSaveGalleryVideo: (video: FoodGalleryVideoItem) => Promise<void>;
@@ -116,15 +115,58 @@ export default function MenuAndOrderSection({
     'Semua'
   );
 
-  // Inline manual weekly menu input state (Admin/Author only)
+  // Inline manual weekly menu input & cross-package copy state (Admin/Author only)
   const [isEditMode, setIsEditMode] = useState(false);
+  const [syncTargetPackageIds, setSyncTargetPackageIds] = useState<
+    CateringPackageId[]
+  >(['reguler']);
+  const [syncTargetDays, setSyncTargetDays] = useState<WeekdayName[]>([
+    'Senin',
+  ]);
+  const [isCopyMode, setIsCopyMode] = useState(false);
+  const [copySourcePackageId, setCopySourcePackageId] =
+    useState<CateringPackageId>('reguler');
+  const [copyTargetPackageIds, setCopyTargetPackageIds] = useState<
+    CateringPackageId[]
+  >([]);
+  const [copySelectedDays, setCopySelectedDays] = useState<WeekdayName[]>([
+    ...WEEKDAYS,
+  ]);
+  const [copySessions, setCopySessions] = useState<'Semua' | MealSession>(
+    'Semua'
+  );
+  const [copyMenuError, setCopyMenuError] = useState<string | null>(null);
   const [lunchTitleDraft, setLunchTitleDraft] = useState('');
   const [lunchDescDraft, setLunchDescDraft] = useState('');
   const [dinnerTitleDraft, setDinnerTitleDraft] = useState('');
   const [dinnerDescDraft, setDinnerDescDraft] = useState('');
   const [isSavingMenu, setIsSavingMenu] = useState(false);
   const [menuSaveError, setMenuSaveError] = useState<string | null>(null);
-  const [savedNotice, setSavedNotice] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [undoMenuSnapshot, setUndoMenuSnapshot] = useState<{
+    label: string;
+    entries: WeeklyMenuEntry[];
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem('dcj_last_menu_undo');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        label?: string;
+        entries?: WeeklyMenuEntry[];
+      };
+      if (
+        typeof parsed?.label === 'string' &&
+        Array.isArray(parsed?.entries) &&
+        parsed.entries.length > 0
+      ) {
+        return { label: parsed.label, entries: parsed.entries };
+      }
+    } catch {
+      // Ignore invalid storage
+    }
+    return null;
+  });
 
   // Pricelist selection state (2 kemasan x 6 tier paket)
   const [selectedPackaging, setSelectedPackaging] =
@@ -168,6 +210,7 @@ export default function MenuAndOrderSection({
 
   useEffect(() => {
     if (editorOpenSignal > 0 && isAdmin) {
+      setIsCopyMode(false);
       setIsEditMode(true);
     }
   }, [editorOpenSignal, isAdmin]);
@@ -280,6 +323,100 @@ export default function MenuAndOrderSection({
       item.session === 'Dinner'
   );
 
+  // Default only to the active package & active day so admin explicitly chooses any extra days/packages to sync
+  useEffect(() => {
+    setSyncTargetPackageIds([selectedPackageId]);
+    setSyncTargetDays([selectedDay]);
+  }, [selectedPackageId, selectedDay, isEditMode]);
+
+  // Initialize copy panel defaults when opened
+  useEffect(() => {
+    if (isCopyMode) {
+      setCopySourcePackageId(selectedPackageId);
+      setCopyTargetPackageIds([]);
+      setCopySelectedDays([...WEEKDAYS]);
+      setCopySessions('Semua');
+      setCopyMenuError(null);
+    }
+  }, [isCopyMode, selectedPackageId]);
+
+  const effectiveTargetPackageIds = Array.from(
+    new Set<CateringPackageId>([selectedPackageId, ...syncTargetPackageIds])
+  );
+  const targetPackages = packages.filter((pkg) =>
+    effectiveTargetPackageIds.includes(pkg.id)
+  );
+  const targetDays = WEEKDAYS.filter(
+    (day) => day === selectedDay || syncTargetDays.includes(day)
+  );
+
+  const toggleSyncTargetPackage = (pkgId: CateringPackageId) => {
+    if (pkgId === selectedPackageId) return;
+    setSyncTargetPackageIds((prev) =>
+      prev.includes(pkgId)
+        ? prev.filter((id) => id !== pkgId)
+        : [...prev, pkgId]
+    );
+  };
+
+  const handleSelectAllTargetPackages = () => {
+    setSyncTargetPackageIds(packages.map((pkg) => pkg.id));
+  };
+
+  const handleResetTargetPackages = () => {
+    setSyncTargetPackageIds([selectedPackageId]);
+  };
+
+  const toggleSyncTargetDay = (day: WeekdayName) => {
+    if (day === selectedDay) return;
+    setSyncTargetDays((prev) =>
+      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]
+    );
+  };
+
+  const handleSelectAllTargetDays = () => {
+    setSyncTargetDays([...WEEKDAYS]);
+  };
+
+  const handleResetTargetDays = () => {
+    setSyncTargetDays([selectedDay]);
+  };
+
+  const copySourcePackage =
+    packages.find((pkg) => pkg.id === copySourcePackageId) ?? packages[0];
+  const copyAvailableTargets = packages.filter(
+    (pkg) => pkg.id !== copySourcePackageId
+  );
+  const copyTargetPackages = copyAvailableTargets.filter((pkg) =>
+    copyTargetPackageIds.includes(pkg.id)
+  );
+  const copyOrderedDays = WEEKDAYS.filter((day) =>
+    copySelectedDays.includes(day)
+  );
+
+  const handleChangeCopySourcePackage = (pkgId: CateringPackageId) => {
+    setCopySourcePackageId(pkgId);
+    setCopyTargetPackageIds((prev) => prev.filter((id) => id !== pkgId));
+    setCopyMenuError(null);
+  };
+
+  const toggleCopyTargetPackage = (pkgId: CateringPackageId) => {
+    if (pkgId === copySourcePackageId) return;
+    setCopyTargetPackageIds((prev) =>
+      prev.includes(pkgId)
+        ? prev.filter((id) => id !== pkgId)
+        : [...prev, pkgId]
+    );
+    setCopyMenuError(null);
+  };
+
+  const toggleCopyDay = (day: WeekdayName) => {
+    setCopySelectedDays((prev) =>
+      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]
+    );
+    setCopyMenuError(null);
+  };
+
   // Sync draft inputs when switching day/package or entering edit mode
   useEffect(() => {
     setLunchTitleDraft(currentLunch?.name ?? '');
@@ -354,28 +491,100 @@ export default function MenuAndOrderSection({
     event.preventDefault();
     if (!isAdmin || !currentLunch || !currentDinner) return;
 
-    const nextLunch: WeeklyMenuEntry = {
-      ...currentLunch,
-      name: (lunchTitleDraft.trim() || currentLunch.name).slice(0, 120),
-      description: (
-        lunchDescDraft.trim() || currentLunch.description
-      ).slice(0, 500),
-    };
-    const nextDinner: WeeklyMenuEntry = {
-      ...currentDinner,
-      name: (dinnerTitleDraft.trim() || currentDinner.name).slice(0, 120),
-      description: (
-        dinnerDescDraft.trim() || currentDinner.description
-      ).slice(0, 500),
-    };
+    const rawLunchTitle = (lunchTitleDraft.trim() || currentLunch.name).slice(
+      0,
+      120
+    );
+    const rawLunchDesc = (
+      lunchDescDraft.trim() || currentLunch.description
+    ).slice(0, 500);
+    const rawDinnerTitle = (
+      dinnerTitleDraft.trim() || currentDinner.name
+    ).slice(0, 120);
+    const rawDinnerDesc = (
+      dinnerDescDraft.trim() || currentDinner.description
+    ).slice(0, 500);
+
+    const entriesToSave: WeeklyMenuEntry[] = targetPackages.flatMap((pkg) =>
+      targetDays.flatMap((day) => {
+        const targetLunch = weeklyMenu.find(
+          (item) =>
+            item.packageId === pkg.id &&
+            item.day === day &&
+            item.session === 'Lunch'
+        );
+        const targetDinner = weeklyMenu.find(
+          (item) =>
+            item.packageId === pkg.id &&
+            item.day === day &&
+            item.session === 'Dinner'
+        );
+        const isCurrentPackage = pkg.id === selectedPackageId;
+        const batch: WeeklyMenuEntry[] = [];
+        if (targetLunch) {
+          batch.push({
+            ...targetLunch,
+            name: isCurrentPackage
+              ? rawLunchTitle
+              : formatMenuNameForPackage(rawLunchTitle, pkg.id),
+            description: rawLunchDesc,
+          });
+        }
+        if (targetDinner) {
+          batch.push({
+            ...targetDinner,
+            name: isCurrentPackage
+              ? rawDinnerTitle
+              : formatMenuNameForPackage(rawDinnerTitle, pkg.id),
+            description: rawDinnerDesc,
+          });
+        }
+        return batch;
+      })
+    );
+
+    if (entriesToSave.length === 0) return;
+
+    const entryIds = new Set(entriesToSave.map((item) => item.id));
+    const previousEntries = weeklyMenu
+      .filter((item) => entryIds.has(item.id))
+      .map((item) => ({ ...item }));
+
+    const targetCount = targetPackages.length;
+    const daySummary =
+      targetDays.length === WEEKDAYS.length
+        ? 'Senin–Jumat'
+        : targetDays.join(', ');
 
     setIsSavingMenu(true);
     setMenuSaveError(null);
     try {
-      await onSaveDayMenu(nextLunch, nextDinner);
+      await onSaveDayMenu(entriesToSave);
+      const snapshot = {
+        label:
+          targetCount === packages.length
+            ? `Semua Paket (${daySummary})`
+            : targetCount === 1
+              ? `${activePackage.name} (${daySummary})`
+              : `${targetCount} Paket (${daySummary})`,
+        entries: previousEntries,
+      };
+      setUndoMenuSnapshot(snapshot);
+      try {
+        window.localStorage.setItem(
+          'dcj_last_menu_undo',
+          JSON.stringify(snapshot)
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
       setIsEditMode(false);
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2500);
+      setSavedNotice(
+        targetCount > 1
+          ? `Menu ${daySummary} berhasil diterapkan ke ${targetCount} paket.`
+          : `Menu ${activePackage.name} (${daySummary}) berhasil diperbarui.`
+      );
+      setTimeout(() => setSavedNotice(null), 4000);
     } catch (err) {
       setMenuSaveError(
         err instanceof Error && err.message.includes('{')
@@ -389,15 +598,144 @@ export default function MenuAndOrderSection({
     }
   };
 
-  const handleResetWeeklyMenu = async () => {
+  const handleCopyMenusBetweenPackages = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!isAdmin) return;
+    if (copyOrderedDays.length === 0) {
+      setCopyMenuError('Pilih minimal 1 hari yang ingin disalin.');
+      return;
+    }
+    if (copyTargetPackages.length === 0) {
+      setCopyMenuError('Pilih minimal 1 paket tujuan.');
+      return;
+    }
+
+    const sessionsToCopy: MealSession[] =
+      copySessions === 'Semua' ? ['Lunch', 'Dinner'] : [copySessions];
+
+    const entriesToSave: WeeklyMenuEntry[] = copyTargetPackages.flatMap(
+      (targetPkg) =>
+        copyOrderedDays.flatMap((day) =>
+          sessionsToCopy.flatMap((session) => {
+            const sourceEntry = weeklyMenu.find(
+              (item) =>
+                item.packageId === copySourcePackageId &&
+                item.day === day &&
+                item.session === session
+            );
+            const targetEntry = weeklyMenu.find(
+              (item) =>
+                item.packageId === targetPkg.id &&
+                item.day === day &&
+                item.session === session
+            );
+            if (!sourceEntry || !targetEntry) return [];
+            return [
+              {
+                ...targetEntry,
+                name: formatMenuNameForPackage(sourceEntry.name, targetPkg.id),
+                description: sourceEntry.description,
+              },
+            ];
+          })
+        )
+    );
+
+    if (entriesToSave.length === 0) return;
+
+    const entryIds = new Set(entriesToSave.map((item) => item.id));
+    const previousEntries = weeklyMenu
+      .filter((item) => entryIds.has(item.id))
+      .map((item) => ({ ...item }));
+
+    const sourceShort = copySourcePackage.name.replace('Paket ', '');
+    const targetSummary =
+      copyTargetPackages.length === 1
+        ? copyTargetPackages[0].name.replace('Paket ', '')
+        : `${copyTargetPackages.length} Paket`;
+    const daySummary =
+      copyOrderedDays.length === WEEKDAYS.length
+        ? 'Senin–Jumat'
+        : copyOrderedDays.join(', ');
+
+    setIsSavingMenu(true);
+    setCopyMenuError(null);
+    try {
+      await onSaveDayMenu(entriesToSave);
+      const snapshot = {
+        label: `Salin ${sourceShort} → ${targetSummary}`,
+        entries: previousEntries,
+      };
+      setUndoMenuSnapshot(snapshot);
+      try {
+        window.localStorage.setItem(
+          'dcj_last_menu_undo',
+          JSON.stringify(snapshot)
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+      setIsCopyMode(false);
+      setSavedNotice(
+        `Menu ${daySummary} dari ${copySourcePackage.name} berhasil diterapkan ke ${
+          copyTargetPackages.length === 1
+            ? copyTargetPackages[0].name
+            : `${copyTargetPackages.length} paket tujuan`
+        }.`
+      );
+      setTimeout(() => setSavedNotice(null), 4500);
+    } catch (err) {
+      setCopyMenuError(
+        err instanceof Error && err.message.includes('{')
+          ? 'Akses ditolak atau koneksi bermasalah. Pastikan akun Admin masih aktif.'
+          : err instanceof Error
+            ? err.message
+            : 'Gagal menyalin menu antar paket.'
+      );
+    } finally {
+      setIsSavingMenu(false);
+    }
+  };
+
+  const handleResetWeeklyMenu = async (allPackages = false) => {
     if (!isAdmin || !currentLunch || !currentDinner) return;
+    const idsToReset = allPackages
+      ? weeklyMenu
+          .filter((item) => item.day === selectedDay)
+          .map((item) => item.id)
+      : [currentLunch.id, currentDinner.id];
+
+    const resetIdSet = new Set(idsToReset);
+    const previousEntries = weeklyMenu
+      .filter((item) => resetIdSet.has(item.id))
+      .map((item) => ({ ...item }));
+
     setIsSavingMenu(true);
     setMenuSaveError(null);
     try {
-      await onResetDayMenu(currentLunch.id, currentDinner.id);
+      await onResetDayMenu(idsToReset);
+      const snapshot = {
+        label: allPackages
+          ? `Reset Semua Paket (${selectedDay})`
+          : `Reset ${activePackage.name} (${selectedDay})`,
+        entries: previousEntries,
+      };
+      setUndoMenuSnapshot(snapshot);
+      try {
+        window.localStorage.setItem(
+          'dcj_last_menu_undo',
+          JSON.stringify(snapshot)
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
       setIsEditMode(false);
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2500);
+      setSavedNotice(
+        allPackages
+          ? `Menu semua paket (${selectedDay}) direset ke bawaan.`
+          : `Menu ${activePackage.name} (${selectedDay}) direset ke bawaan.`
+      );
+      setTimeout(() => setSavedNotice(null), 4000);
     } catch (err) {
       let friendly = 'Gagal mereset menu ke setelan awal.';
       if (err instanceof Error) {
@@ -412,6 +750,35 @@ export default function MenuAndOrderSection({
         }
       }
       setMenuSaveError(friendly);
+    } finally {
+      setIsSavingMenu(false);
+    }
+  };
+
+  const handleUndoLastMenuChange = async () => {
+    if (!isAdmin || !undoMenuSnapshot || undoMenuSnapshot.entries.length === 0) {
+      return;
+    }
+    setIsSavingMenu(true);
+    setMenuSaveError(null);
+    try {
+      await onSaveDayMenu(undoMenuSnapshot.entries);
+      setUndoMenuSnapshot(null);
+      try {
+        window.localStorage.removeItem('dcj_last_menu_undo');
+      } catch {
+        // Ignore storage errors
+      }
+      setSavedNotice('Perubahan menu terakhir berhasil dibatalkan (Undo).');
+      setTimeout(() => setSavedNotice(null), 4000);
+    } catch (err) {
+      setMenuSaveError(
+        err instanceof Error && err.message.includes('{')
+          ? 'Akses ditolak atau koneksi bermasalah. Pastikan akun Admin masih aktif.'
+          : err instanceof Error
+            ? err.message
+            : 'Gagal membatalkan perubahan menu.'
+      );
     } finally {
       setIsSavingMenu(false);
     }
@@ -487,20 +854,52 @@ export default function MenuAndOrderSection({
               })}
             </div>
 
-            {/* Manual Menu Input Toggle — only visible to verified Authors/Admins */}
+            {/* Manual Menu Input & Cross-Package Copy Toggles — only visible to verified Authors/Admins */}
             {isAdmin && (
-              <button
-                type="button"
-                onClick={() => setIsEditMode((prev) => !prev)}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  isEditMode
-                    ? 'bg-[#0D1917] border-[#0D1917] text-[#9EFF4D]'
-                    : 'bg-white border-neutral-200 text-[#0D1917] hover:border-neutral-300'
-                }`}
-              >
-                <PencilLine className="w-3.5 h-3.5" />
-                <span>{isEditMode ? 'Tutup Editor' : 'Input Menu Manual'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditMode((prev) => {
+                      const next = !prev;
+                      if (next) setIsCopyMode(false);
+                      return next;
+                    });
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    isEditMode
+                      ? 'bg-[#0D1917] border-[#0D1917] text-[#9EFF4D]'
+                      : 'bg-white border-neutral-200 text-[#0D1917] hover:border-neutral-300'
+                  }`}
+                >
+                  <PencilLine className="w-3.5 h-3.5" />
+                  <span>
+                    {isEditMode ? 'Tutup Editor' : 'Input Menu Manual'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCopyMode((prev) => {
+                      const next = !prev;
+                      if (next) setIsEditMode(false);
+                      return next;
+                    });
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    isCopyMode
+                      ? 'bg-[#0D1917] border-[#0D1917] text-[#9EFF4D]'
+                      : 'bg-white border-neutral-200 text-[#0D1917] hover:border-neutral-300'
+                  }`}
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>
+                    {isCopyMode
+                      ? 'Tutup Salin Menu'
+                      : 'Salin Menu Antar Paket'}
+                  </span>
+                </button>
+              </div>
             )}
           </motion.div>
         </div>
@@ -597,16 +996,29 @@ export default function MenuAndOrderSection({
             );
           })}
 
-          {savedNotice && (
-            <span className="ml-auto text-xs font-medium text-[#035E2A]">
-              Menu berhasil diperbarui.
-            </span>
-          )}
-          {isMenuLoading && !savedNotice && (
-            <span className="ml-auto text-xs text-neutral-400">
-              Menyinkronkan menu...
-            </span>
-          )}
+          <div className="ml-auto flex flex-wrap items-center gap-2.5">
+            {isAdmin && undoMenuSnapshot && (
+              <button
+                type="button"
+                disabled={isSavingMenu}
+                onClick={() => void handleUndoLastMenuChange()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-neutral-200 bg-white hover:border-[#0D1917] text-xs font-medium text-[#0D1917] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Undo2 className="w-3.5 h-3.5 text-[#035E2A]" />
+                <span>Undo ({undoMenuSnapshot.label})</span>
+              </button>
+            )}
+            {savedNotice && (
+              <span className="text-xs font-medium text-[#035E2A]">
+                {savedNotice}
+              </span>
+            )}
+            {isMenuLoading && !savedNotice && (
+              <span className="text-xs text-neutral-400">
+                Menyinkronkan menu...
+              </span>
+            )}
+          </div>
         </motion.div>
 
         {/* Inline Manual Menu Input Form (Admin/Author Only) */}
@@ -638,15 +1050,35 @@ export default function MenuAndOrderSection({
                     seluruh pelanggan.
                   </p>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  {undoMenuSnapshot && (
+                    <button
+                      type="button"
+                      disabled={isSavingMenu}
+                      onClick={() => void handleUndoLastMenuChange()}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#035E2A] hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      <span>Undo Terakhir</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={isSavingMenu}
-                    onClick={() => void handleResetWeeklyMenu()}
+                    onClick={() => void handleResetWeeklyMenu(false)}
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-600 hover:text-[#0D1917] disabled:opacity-50 cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Reset Hari Ini</span>
+                    <span>Reset {activePackage.name.replace('Paket ', '')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSavingMenu}
+                    onClick={() => void handleResetWeeklyMenu(true)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-600 hover:text-[#0D1917] disabled:opacity-50 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reset Semua Paket</span>
                   </button>
                   <button
                     type="button"
@@ -704,6 +1136,150 @@ export default function MenuAndOrderSection({
                 </div>
               </div>
 
+              {/* Day & Package Multi-Select Matrix */}
+              <div className="rounded-xl border border-neutral-200 bg-white px-3.5 py-3 space-y-4">
+                {/* Day Multi-Select */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="text-xs leading-relaxed text-neutral-700">
+                      <strong className="font-semibold text-[#0D1917]">
+                        Terapkan ke hari lain (opsional)
+                      </strong>
+                      <span className="block text-[11px] text-neutral-500 mt-0.5">
+                        Centang hari apa saja yang ingin memakai menu yang sama.
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={targetDays.length === WEEKDAYS.length}
+                        onClick={handleSelectAllTargetDays}
+                        className="text-[11px] font-semibold text-[#0D1917] underline hover:opacity-75 disabled:opacity-40 cursor-pointer disabled:cursor-default"
+                      >
+                        Semua Hari
+                      </button>
+                      {targetDays.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={handleResetTargetDays}
+                          className="text-[11px] font-medium text-neutral-500 underline hover:text-[#0D1917] cursor-pointer"
+                        >
+                          Hanya {selectedDay}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {WEEKDAYS.map((day) => {
+                      const isCurrent = day === selectedDay;
+                      const isChecked = targetDays.includes(day);
+                      return (
+                        <label
+                          key={day}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors select-none ${
+                            isCurrent
+                              ? 'border-[#0D1917] bg-[#0D1917] text-white font-semibold cursor-default'
+                              : isChecked
+                                ? 'border-[#0D1917] bg-[#F4F7F3] text-[#0D1917] font-semibold cursor-pointer'
+                                : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-300 cursor-pointer'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            disabled={isCurrent}
+                            onChange={() => toggleSyncTargetDay(day)}
+                            className={`h-3.5 w-3.5 rounded border-neutral-300 accent-[#0D1917] ${
+                              isCurrent ? 'cursor-default' : 'cursor-pointer'
+                            }`}
+                          />
+                          <span>{day}</span>
+                          {isCurrent && (
+                            <span className="text-[10px] font-medium text-[#9EFF4D]">
+                              (Aktif)
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Package Multi-Select */}
+                <div className="border-t border-neutral-100 pt-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="text-xs leading-relaxed text-neutral-700">
+                      <strong className="font-semibold text-[#0D1917]">
+                        Terapkan juga ke paket lain (opsional)
+                      </strong>
+                      <span className="block text-[11px] text-neutral-500 mt-0.5">
+                        Centang paket mana saja yang ingin ikut terisi otomatis
+                        dengan lauk &amp; deskripsi ini (label paket tetap
+                        menyesuaikan).
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={targetPackages.length === packages.length}
+                        onClick={handleSelectAllTargetPackages}
+                        className="text-[11px] font-semibold text-[#0D1917] underline hover:opacity-75 disabled:opacity-40 cursor-pointer disabled:cursor-default"
+                      >
+                        Pilih Semua
+                      </button>
+                      {targetPackages.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={handleResetTargetPackages}
+                          className="text-[11px] font-medium text-neutral-500 underline hover:text-[#0D1917] cursor-pointer"
+                        >
+                          Hanya {activePackage.name.replace('Paket ', '')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {packages.map((pkg) => {
+                      const isCurrent = pkg.id === selectedPackageId;
+                      const isChecked = effectiveTargetPackageIds.includes(
+                        pkg.id
+                      );
+                      const shortName = pkg.name.replace('Paket ', '');
+                      return (
+                        <label
+                          key={pkg.id}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors select-none ${
+                            isCurrent
+                              ? 'border-[#0D1917] bg-[#0D1917] text-white font-semibold cursor-default'
+                              : isChecked
+                                ? 'border-[#0D1917] bg-[#F4F7F3] text-[#0D1917] font-semibold cursor-pointer'
+                                : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-300 cursor-pointer'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            disabled={isCurrent}
+                            onChange={() => toggleSyncTargetPackage(pkg.id)}
+                            className={`h-3.5 w-3.5 rounded border-neutral-300 accent-[#0D1917] ${
+                              isCurrent ? 'cursor-default' : 'cursor-pointer'
+                            }`}
+                          />
+                          <span>{shortName}</span>
+                          {isCurrent && (
+                            <span className="text-[10px] font-medium text-[#9EFF4D]">
+                              (Aktif)
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
               {menuSaveError && (
                 <p role="alert" className="text-xs font-medium text-red-600">
                   {menuSaveError}
@@ -725,8 +1301,276 @@ export default function MenuAndOrderSection({
                   className="px-4 py-2 rounded-lg bg-[#0D1917] text-[#9EFF4D] text-xs font-semibold hover:bg-[#192C28] disabled:opacity-60 transition-colors cursor-pointer"
                 >
                   {isSavingMenu
-                    ? 'Menyimpan...'
-                    : `Simpan Menu ${selectedDay}`}
+                    ? targetPackages.length > 1 || targetDays.length > 1
+                      ? `Menyimpan (${targetDays.length} hari · ${targetPackages.length} paket)...`
+                      : 'Menyimpan...'
+                    : `Simpan ke ${
+                        targetPackages.length === packages.length
+                          ? 'Semua Paket'
+                          : targetPackages.length > 1
+                            ? `${targetPackages.length} Paket`
+                            : activePackage.name.replace('Paket ', '')
+                      } (${
+                        targetDays.length === WEEKDAYS.length
+                          ? 'Senin–Jumat'
+                          : targetDays.join(', ')
+                      })`}
+                </button>
+              </div>
+            </motion.form>
+          )}
+        </AnimatePresence>
+
+        {/* Cross-Package & Multi-Day Menu Sync Form (Admin/Author Only) */}
+        <AnimatePresence>
+          {isAdmin && isCopyMode && (
+            <motion.form
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.2 }}
+              onSubmit={handleCopyMenusBetweenPackages}
+              className="mb-8 rounded-2xl border border-[#0D1917] bg-[#F7F9F8] p-5 sm:p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold text-[#0D1917]">
+                      Salin Menu Antar Paket (Per Hari)
+                    </h3>
+                    {adminEmail && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#035E2A]">
+                        <ShieldCheck className="w-3 h-3" />
+                        {adminEmail}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-neutral-500 mt-0.5">
+                    Salin jadwal menu dari satu paket ke paket lainnya sesuai
+                    hari masing-masing (Senin → Senin, Selasa → Selasa, dst).
+                  </p>
+                </div>
+                {undoMenuSnapshot && (
+                  <button
+                    type="button"
+                    disabled={isSavingMenu}
+                    onClick={() => void handleUndoLastMenuChange()}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#035E2A] hover:underline disabled:opacity-50 cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span>Undo Terakhir</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-neutral-200 bg-white px-4 py-3.5 space-y-4">
+                {/* Step 1: Source Package */}
+                <div className="space-y-2">
+                  <span className="block text-xs font-semibold text-[#0D1917]">
+                    1. Ambil menu dari paket sumber
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {packages.map((pkg) => {
+                      const isSource = pkg.id === copySourcePackageId;
+                      return (
+                        <button
+                          key={pkg.id}
+                          type="button"
+                          onClick={() => handleChangeCopySourcePackage(pkg.id)}
+                          className={`px-2.5 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer ${
+                            isSource
+                              ? 'border-[#0D1917] bg-[#0D1917] text-[#9EFF4D] font-semibold'
+                              : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-300'
+                          }`}
+                        >
+                          {pkg.name.replace('Paket ', '')}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Step 2: Days & Sessions */}
+                <div className="border-t border-neutral-100 pt-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#0D1917]">
+                      2. Pilih hari yang ingin disalin
+                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={copyOrderedDays.length === WEEKDAYS.length}
+                        onClick={() => setCopySelectedDays([...WEEKDAYS])}
+                        className="text-[11px] font-semibold text-[#0D1917] underline hover:opacity-75 disabled:opacity-40 cursor-pointer disabled:cursor-default"
+                      >
+                        Semua Hari (Senin–Jumat)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCopySelectedDays([selectedDay])}
+                        className="text-[11px] font-medium text-neutral-500 underline hover:text-[#0D1917] cursor-pointer"
+                      >
+                        Hanya {selectedDay}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap gap-2">
+                      {WEEKDAYS.map((day) => {
+                        const isChecked = copySelectedDays.includes(day);
+                        return (
+                          <label
+                            key={day}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors select-none cursor-pointer ${
+                              isChecked
+                                ? 'border-[#0D1917] bg-[#F4F7F3] text-[#0D1917] font-semibold'
+                                : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-300'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleCopyDay(day)}
+                              className="h-3.5 w-3.5 rounded border-neutral-300 accent-[#0D1917] cursor-pointer"
+                            />
+                            <span>{day}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <div className="inline-flex items-center rounded-lg border border-neutral-200 bg-neutral-50 p-0.5">
+                      {(['Semua', 'Lunch', 'Dinner'] as const).map((sess) => {
+                        const active = copySessions === sess;
+                        return (
+                          <button
+                            key={sess}
+                            type="button"
+                            onClick={() => setCopySessions(sess)}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#0D1917] text-[#9EFF4D]'
+                                : 'text-neutral-600 hover:text-[#0D1917]'
+                            }`}
+                          >
+                            {sess === 'Semua' ? 'Lunch & Dinner' : sess}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Step 3: Target Packages */}
+                <div className="border-t border-neutral-100 pt-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#0D1917]">
+                      3. Terapkan otomatis ke paket tujuan
+                    </span>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={
+                          copyTargetPackages.length ===
+                          copyAvailableTargets.length
+                        }
+                        onClick={() =>
+                          setCopyTargetPackageIds(
+                            copyAvailableTargets.map((pkg) => pkg.id)
+                          )
+                        }
+                        className="text-[11px] font-semibold text-[#0D1917] underline hover:opacity-75 disabled:opacity-40 cursor-pointer disabled:cursor-default"
+                      >
+                        Pilih Semua Paket Lain
+                      </button>
+                      {copyTargetPackages.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCopyTargetPackageIds([])}
+                          className="text-[11px] font-medium text-neutral-500 underline hover:text-[#0D1917] cursor-pointer"
+                        >
+                          Kosongkan
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    {copyAvailableTargets.map((pkg) => {
+                      const isChecked = copyTargetPackageIds.includes(pkg.id);
+                      return (
+                        <label
+                          key={pkg.id}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors select-none cursor-pointer ${
+                            isChecked
+                              ? 'border-[#0D1917] bg-[#F4F7F3] text-[#0D1917] font-semibold'
+                              : 'border-neutral-200 bg-white text-neutral-700 hover:border-neutral-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleCopyTargetPackage(pkg.id)}
+                            className="h-3.5 w-3.5 rounded border-neutral-300 accent-[#0D1917] cursor-pointer"
+                          />
+                          <span>{pkg.name.replace('Paket ', '')}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {copyTargetPackages.length > 0 && copyOrderedDays.length > 0 && (
+                  <p className="text-[11px] text-[#035E2A] bg-[#F4F7F3] border border-[#035E2A]/15 rounded-lg px-3 py-2">
+                    Menu{' '}
+                    <strong>
+                      {copyOrderedDays.length === WEEKDAYS.length
+                        ? 'Senin–Jumat'
+                        : copyOrderedDays.join(', ')}
+                    </strong>{' '}
+                    ({copySessions === 'Semua' ? 'Lunch & Dinner' : copySessions}
+                    ) dari <strong>{copySourcePackage.name}</strong> akan
+                    disalin sesuai harinya ke{' '}
+                    <strong>
+                      {copyTargetPackages
+                        .map((pkg) => pkg.name.replace('Paket ', ''))
+                        .join(', ')}
+                    </strong>
+                    .
+                  </p>
+                )}
+              </div>
+
+              {copyMenuError && (
+                <p role="alert" className="text-xs font-medium text-red-600">
+                  {copyMenuError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingMenu}
+                  onClick={() => setIsCopyMode(false)}
+                  className="px-4 py-2 rounded-lg text-xs font-medium text-neutral-600 hover:text-[#0D1917] disabled:opacity-50 cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    isSavingMenu ||
+                    copyTargetPackages.length === 0 ||
+                    copyOrderedDays.length === 0
+                  }
+                  className="px-4 py-2 rounded-lg bg-[#0D1917] text-[#9EFF4D] text-xs font-semibold hover:bg-[#192C28] disabled:opacity-50 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {isSavingMenu
+                    ? `Menyalin (${copyTargetPackages.length} Paket · ${copyOrderedDays.length} Hari)...`
+                    : copyTargetPackages.length === 0
+                      ? 'Pilih Paket Tujuan'
+                      : `Terapkan ke ${copyTargetPackages.length} Paket (${copyOrderedDays.length} Hari)`}
                 </button>
               </div>
             </motion.form>
@@ -930,7 +1774,7 @@ export default function MenuAndOrderSection({
               isDraggingCarousel ? 'cursor-grabbing' : 'cursor-grab'
             }`}
           >
-            {packages.map((pkg, idx) => {
+            {packages.map((pkg) => {
               const active = selectedPackageId === pkg.id;
               return (
                 <motion.div
@@ -939,7 +1783,7 @@ export default function MenuAndOrderSection({
                     cardRefs.current[pkg.id] = node;
                   }}
                   variants={CAROUSEL_CARD_VARIANTS}
-                  className="shrink-0 w-[248px] sm:w-[292px] snap-start flex"
+                  className="shrink-0 w-[256px] sm:w-[296px] snap-start flex"
                 >
                   <motion.div
                     role="button"
@@ -947,9 +1791,9 @@ export default function MenuAndOrderSection({
                     animate={{
                       y: active ? -4 : 0,
                     }}
-                    whileHover={{ y: -6 }}
+                    whileHover={{ y: -5 }}
                     transition={{
-                      duration: 0.22,
+                      duration: 0.2,
                       ease: EDITORIAL_EASE,
                     }}
                     onClick={() => {
@@ -962,75 +1806,72 @@ export default function MenuAndOrderSection({
                         selectAndCenterPackage(pkg.id);
                       }
                     }}
-                    className={`group w-full text-left rounded-2xl border p-3.5 sm:p-4 transition-colors flex flex-col justify-between gap-3.5 sm:gap-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D1917] ${
+                    className={`group w-full text-left rounded-2xl border p-3.5 transition-all duration-200 flex flex-col justify-between gap-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D1917] ${
                       active
                         ? 'border-[#0D1917] bg-[#0D1917] text-white shadow-lg'
-                        : 'border-neutral-200 bg-white text-[#0D1917] hover:border-neutral-300'
+                        : 'border-neutral-200/80 bg-white text-[#0D1917] hover:border-neutral-300 hover:shadow-sm'
                     }`}
                   >
-                  <div className="space-y-3.5">
-                    <PackageRealpictSlot pkg={pkg} isActive={active} />
+                    <div className="space-y-3">
+                      <PackageRealpictSlot pkg={pkg} isActive={active} />
 
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="px-0.5">
                         <span
-                          className={`text-[11px] font-medium ${
-                            active ? 'text-[#9EFF4D]' : 'text-neutral-500'
+                          className={`block text-[11px] font-medium tracking-tight ${
+                            active ? 'text-[#9EFF4D]' : 'text-[#035E2A]'
                           }`}
                         >
                           {pkg.tagline}
                         </span>
-                        <span
-                          className={`font-mono text-[10px] tabular-nums ${
-                            active ? 'text-neutral-400' : 'text-neutral-400'
+                        <h3 className="text-[17px] font-semibold tracking-tight mt-0.5">
+                          {pkg.name}
+                        </h3>
+                        <p
+                          className={`text-xs mt-1 leading-relaxed line-clamp-2 ${
+                            active ? 'text-neutral-300' : 'text-neutral-500'
                           }`}
                         >
-                          0{idx + 1}
-                        </span>
+                          {pkg.summary}
+                        </p>
                       </div>
-                      <h3 className="text-lg font-semibold mt-1">{pkg.name}</h3>
-                      <p
-                        className={`text-xs mt-1.5 leading-relaxed line-clamp-2 ${
-                          active ? 'text-neutral-300' : 'text-neutral-500'
-                        }`}
-                      >
-                        {pkg.summary}
-                      </p>
                     </div>
-                  </div>
 
-                  <div className="pt-3.5 border-t border-current/10 flex items-center justify-between gap-2">
-                    <div>
-                      <span
-                        className={`block text-[10px] ${
-                          active ? 'text-neutral-400' : 'text-neutral-500'
-                        }`}
-                      >
-                        Mulai dari (Harian 1)
-                      </span>
-                      <span className="text-base font-bold tabular-nums">
-                        {formatRupiah(pkg.disposable.harian1)}
-                      </span>
-                    </div>
-                    <motion.button
-                      type="button"
-                      whileHover={{ scale: 1.03 }}
-                      whileTap={{ scale: 0.94 }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        selectAndCenterPackage(pkg.id);
-                        setIsPricelistModalOpen(true);
-                      }}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
-                        active
-                          ? 'bg-[#9EFF4D] text-[#0D1917] hover:bg-[#b5ff78]'
-                          : 'bg-[#F1F5F3] text-[#035E2A] hover:bg-[#0D1917] hover:text-[#9EFF4D]'
+                    <div
+                      className={`pt-3 px-0.5 border-t flex items-center justify-between gap-2 ${
+                        active ? 'border-white/10' : 'border-black/[0.06]'
                       }`}
                     >
-                      <span>Lihat Pricelist</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    </motion.button>
-                  </div>
+                      <div>
+                        <span
+                          className={`block text-[10px] ${
+                            active ? 'text-neutral-400' : 'text-neutral-500'
+                          }`}
+                        >
+                          Mulai dari
+                        </span>
+                        <span className="font-mono text-[15px] font-bold tabular-nums">
+                          {formatRupiah(pkg.disposable.harian1)}
+                        </span>
+                      </div>
+                      <motion.button
+                        type="button"
+                        whileHover={{ scale: 1.03 }}
+                        whileTap={{ scale: 0.95 }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          selectAndCenterPackage(pkg.id);
+                          setIsPricelistModalOpen(true);
+                        }}
+                        className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer shrink-0 ${
+                          active
+                            ? 'bg-[#9EFF4D] text-[#0D1917] hover:bg-[#b5ff78]'
+                            : 'bg-[#F3F5F4] text-[#0D1917] hover:bg-[#0D1917] hover:text-[#9EFF4D]'
+                        }`}
+                      >
+                        <span>Lihat Pricelist</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </motion.button>
+                    </div>
                   </motion.div>
                 </motion.div>
               );

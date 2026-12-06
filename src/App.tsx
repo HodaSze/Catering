@@ -17,6 +17,7 @@ import {
   FoodGalleryVideoItem,
   INITIAL_GALLERY_VIDEOS,
   INITIAL_WEEKLY_MENU,
+  PACKAGE_NOTES,
   WeeklyMenuEntry,
 } from './data/cateringData';
 import {
@@ -29,6 +30,7 @@ import {
   fetchFoodGalleryVideos,
   fetchPackagePricelistOverrides,
   fetchWeeklyMenuOverrides,
+  formatReadableFirebaseError,
   saveFoodGalleryVideo,
   savePackagePricelistOverride,
   saveWeeklyMenuEntry,
@@ -42,7 +44,17 @@ function mergeWeeklyMenus(
 ): WeeklyMenuEntry[] {
   if (overrides.length === 0) return baseMenus;
   const overrideMap = new Map(overrides.map((item) => [item.id, item]));
-  return baseMenus.map((item) => overrideMap.get(item.id) ?? item);
+  return baseMenus.map((item) => {
+    const override = overrideMap.get(item.id);
+    if (!override) return item;
+    if (
+      override.packageId === 'fampack' &&
+      override.note === 'Kemasan porsi keluarga (3–4 pax)'
+    ) {
+      return { ...override, note: PACKAGE_NOTES.fampack };
+    }
+    return override;
+  });
 }
 
 function mergePackages(
@@ -141,17 +153,22 @@ export default function App() {
       setUser(nextUser);
       if (!nextUser) {
         setIsAdmin(false);
+        setAuthError(null);
         return;
       }
       void checkUserIsAdmin(nextUser)
         .then((adminStatus) => {
           setIsAdmin(adminStatus);
+          setAuthError(null);
         })
         .catch((err) => {
           setIsAdmin(false);
           if (!isTransientConnectivityError(err)) {
-            setFatalError(
-              err instanceof Error ? err : new Error(String(err))
+            setAuthError(
+              formatReadableFirebaseError(
+                err,
+                'Gagal memverifikasi status admin akun Anda.'
+              )
             );
           }
         });
@@ -211,6 +228,7 @@ export default function App() {
     setAuthError(null);
     try {
       const signedInUser = await signInAdminWithGoogle();
+      setUser(signedInUser);
       const adminStatus = await checkUserIsAdmin(signedInUser);
       setIsAdmin(adminStatus);
     } catch (err) {
@@ -227,11 +245,21 @@ export default function App() {
         setAuthError(
           'Pop-up login diblokir browser. Izinkan pop-up untuk melanjutkan.'
         );
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          'Domain aplikasi ini belum diizinkan di Firebase Authentication (Authorized Domains).'
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setAuthError(
+          'Login Google belum diaktifkan pada proyek Firebase Authentication.'
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setAuthError(
+          'Koneksi jaringan bermasalah saat menghubungi Google Login.'
+        );
       } else {
         setAuthError(
-          err instanceof Error
-            ? err.message
-            : 'Gagal masuk dengan akun Google.'
+          formatReadableFirebaseError(err, 'Gagal masuk dengan akun Google.')
         );
       }
     } finally {
@@ -247,49 +275,40 @@ export default function App() {
       setIsAdmin(false);
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'Gagal keluar dari sesi admin.'
+        formatReadableFirebaseError(err, 'Gagal keluar dari sesi admin.')
       );
     } finally {
       setAuthLoading(false);
     }
   };
 
-  const handleSaveDayMenu = async (
-    lunchEntry: WeeklyMenuEntry,
-    dinnerEntry: WeeklyMenuEntry
-  ) => {
+  const handleSaveDayMenu = async (entries: WeeklyMenuEntry[]) => {
     if (!user || !isAdmin) {
       throw new Error('Hanya Admin terverifikasi yang dapat mengubah menu.');
     }
-    await Promise.all([
-      saveWeeklyMenuEntry(lunchEntry, user.uid),
-      saveWeeklyMenuEntry(dinnerEntry, user.uid),
-    ]);
+    await Promise.all(
+      entries.map((entry) => saveWeeklyMenuEntry(entry, user.uid))
+    );
+    const updatedMap = new Map(entries.map((entry) => [entry.id, entry]));
     setWeeklyMenu((prev) =>
-      prev.map((item) => {
-        if (item.id === lunchEntry.id) return lunchEntry;
-        if (item.id === dinnerEntry.id) return dinnerEntry;
-        return item;
-      })
+      prev.map((item) => updatedMap.get(item.id) ?? item)
     );
   };
 
-  const handleResetDayMenu = async (lunchId: string, dinnerId: string) => {
+  const handleResetDayMenu = async (menuIds: string[]) => {
     if (!user || !isAdmin) {
       throw new Error('Hanya Admin terverifikasi yang dapat mereset menu.');
     }
-    await Promise.all([
-      deleteWeeklyMenuEntry(lunchId),
-      deleteWeeklyMenuEntry(dinnerId),
-    ]);
-    const defaultLunch = INITIAL_WEEKLY_MENU.find((m) => m.id === lunchId);
-    const defaultDinner = INITIAL_WEEKLY_MENU.find((m) => m.id === dinnerId);
+    await Promise.all(menuIds.map((id) => deleteWeeklyMenuEntry(id)));
+    const resetIdSet = new Set(menuIds);
+    const defaultMap = new Map(
+      INITIAL_WEEKLY_MENU.filter((m) => resetIdSet.has(m.id)).map((m) => [
+        m.id,
+        m,
+      ])
+    );
     setWeeklyMenu((prev) =>
-      prev.map((item) => {
-        if (item.id === lunchId && defaultLunch) return defaultLunch;
-        if (item.id === dinnerId && defaultDinner) return defaultDinner;
-        return item;
-      })
+      prev.map((item) => defaultMap.get(item.id) ?? item)
     );
   };
 
@@ -383,7 +402,9 @@ export default function App() {
         <Header
           selectedMenuCount={selectedMenuIds.length}
           activeZoneName="Yogyakarta"
+          isAdmin={isAdmin}
           onNavigate={handleNavigate}
+          onOpenAdminModal={() => setIsAdminModalOpen(true)}
         />
 
         <main>
@@ -425,6 +446,10 @@ export default function App() {
           onSignIn={handleAdminSignIn}
           onSignOut={handleAdminSignOut}
           onOpenMenuEditor={handleOpenMenuEditorFromModal}
+          onNavigateSection={(sectionId) => {
+            setIsAdminModalOpen(false);
+            handleNavigate(sectionId);
+          }}
         />
       </div>
     </MotionConfig>

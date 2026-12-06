@@ -144,8 +144,6 @@ export default function HeroSection({
                   onMouseEnter={() => setActiveHighlight(item)}
                   onMouseLeave={() => setActiveHighlight(null)}
                   className={`cursor-pointer transition-opacity duration-150 focus-visible:outline-2 focus-visible:outline-[#0D1917] rounded-xs ${
-                    idx === 0 ? "font-['Plus_Jakarta_Sans'] " : ''
-                  }${
                     activeHighlight && activeHighlight !== item
                       ? 'opacity-65'
                       : 'opacity-100 underline decoration-[#0D1917]/30 underline-offset-4 hover:decoration-[#0D1917]'

@@ -1,4 +1,11 @@
-import { FormEvent, useEffect, useRef, useState } from 'react';
+import {
+  ChangeEvent,
+  DragEvent,
+  FormEvent,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowRight,
@@ -11,6 +18,8 @@ import {
   Plus,
   RotateCcw,
   ShieldCheck,
+  Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import {
@@ -24,6 +33,12 @@ import {
   formatRupiah,
 } from '../data/cateringData';
 import PackageRealpictSlot from './PackageRealpictSlot';
+import {
+  MAX_REALPICT_IMAGE_LENGTH,
+  compressImageFileToDataUrl,
+  extractGoogleDriveFileId,
+  normalizeRealpictUrl,
+} from '../lib/imageUtils';
 
 interface PackagePricelistPanelProps {
   activePackage: CateringPackageInfo;
@@ -63,11 +78,15 @@ export default function PackagePricelistPanel({
   const [viewMode, setViewMode] = useState<ViewMode>('compare');
   const [isEditMode, setIsEditMode] = useState(false);
   const tierRowRef = useRef<HTMLDivElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Admin manual pricelist draft state
   const [taglineDraft, setTaglineDraft] = useState(activePackage.tagline);
   const [summaryDraft, setSummaryDraft] = useState(activePackage.summary);
   const [imageDraft, setImageDraft] = useState(activePackage.image ?? '');
+  const [isDraggingPhoto, setIsDraggingPhoto] = useState(false);
+  const [isProcessingPhoto, setIsProcessingPhoto] = useState(false);
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [reusableDraft, setReusableDraft] = useState<TierPriceMap>(
     activePackage.reusable
   );
@@ -90,6 +109,8 @@ export default function PackagePricelistPanel({
     setImageDraft(activePackage.image ?? '');
     setReusableDraft({ ...activePackage.reusable });
     setDisposableDraft({ ...activePackage.disposable });
+    setIsDraggingPhoto(false);
+    setPhotoError(null);
     setSaveError(null);
   }, [activePackage, isEditMode]);
 
@@ -135,13 +156,65 @@ export default function PackagePricelistPanel({
     }
   };
 
+  const handleProcessPhotoFile = async (file: File) => {
+    setPhotoError(null);
+    setIsProcessingPhoto(true);
+    try {
+      const compressedDataUrl = await compressImageFileToDataUrl(file);
+      setImageDraft(compressedDataUrl);
+    } catch (err) {
+      setPhotoError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal memproses foto. Coba pilih file gambar lain.'
+      );
+    } finally {
+      setIsProcessingPhoto(false);
+    }
+  };
+
+  const handlePhotoDragOver = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!isDraggingPhoto) {
+      setIsDraggingPhoto(true);
+    }
+  };
+
+  const handlePhotoDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setIsDraggingPhoto(false);
+  };
+
+  const handlePhotoDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setIsDraggingPhoto(false);
+    const file = event.dataTransfer.files?.[0];
+    if (file) {
+      void handleProcessPhotoFile(file);
+    }
+  };
+
+  const handlePhotoInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (file) {
+      void handleProcessPhotoFile(file);
+    }
+  };
+
   const handleSaveSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!isAdmin) return;
 
     const cleanTagline = taglineDraft.trim().slice(0, 80);
     const cleanSummary = summaryDraft.trim().slice(0, 300);
-    const cleanImage = imageDraft.trim().slice(0, 500);
+    const cleanImage = normalizeRealpictUrl(imageDraft.trim()).slice(
+      0,
+      MAX_REALPICT_IMAGE_LENGTH
+    );
 
     if (!cleanTagline || !cleanSummary) {
       setSaveError('Tagline dan keterangan paket tidak boleh kosong.');
@@ -352,7 +425,7 @@ export default function PackagePricelistPanel({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">
                   Tagline Paket
@@ -366,21 +439,139 @@ export default function PackagePricelistPanel({
                 />
               </div>
 
-              <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-neutral-700 mb-1">
-                  Path / URL Foto Realpict (Opsional)
-                </label>
-                <input
-                  type="text"
-                  maxLength={500}
-                  value={imageDraft}
-                  onChange={(e) => setImageDraft(e.target.value)}
-                  placeholder="/assets/packages/reguler.jpg atau https://..."
-                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] placeholder:text-neutral-400 focus:outline-none focus:border-[#0D1917]"
-                />
+              {/* Drag & Drop Photo Realpict + URL / Google Drive */}
+              <div className="rounded-xl border border-neutral-200 bg-white p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="block text-xs font-semibold text-[#0D1917]">
+                      Foto Realpict Paket (Opsional)
+                    </span>
+                    <span className="block text-[11px] text-neutral-500">
+                      Tarik &amp; lepas file foto langsung ke kotak di bawah,
+                      atau tempel link foto / Google Drive.
+                    </span>
+                  </div>
+                  {imageDraft && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImageDraft('');
+                        setPhotoError(null);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 hover:underline cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Hapus Foto</span>
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  onDragOver={handlePhotoDragOver}
+                  onDragEnter={handlePhotoDragOver}
+                  onDragLeave={handlePhotoDragLeave}
+                  onDrop={handlePhotoDrop}
+                  onClick={() => photoInputRef.current?.click()}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      photoInputRef.current?.click();
+                    }
+                  }}
+                  className={`rounded-xl border-2 border-dashed p-3.5 transition-colors cursor-pointer flex flex-col sm:flex-row items-center gap-3.5 ${
+                    isDraggingPhoto
+                      ? 'border-[#0D1917] bg-[#F4F7F3]'
+                      : 'border-neutral-200 bg-[#F7F9F8] hover:border-neutral-300'
+                  }`}
+                >
+                  <input
+                    ref={photoInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/*"
+                    onChange={handlePhotoInputChange}
+                    className="hidden"
+                  />
+
+                  <div className="w-28 shrink-0">
+                    <PackageRealpictSlot
+                      pkg={{
+                        ...activePackage,
+                        image: imageDraft.trim() || undefined,
+                      }}
+                      isActive={false}
+                      enableZoom={false}
+                    />
+                  </div>
+
+                  <div className="flex-1 text-center sm:text-left">
+                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0D1917]">
+                      <UploadCloud className="w-4 h-4 text-[#035E2A]" />
+                      <span>
+                        {isProcessingPhoto
+                          ? 'Mengompresi foto...'
+                          : isDraggingPhoto
+                            ? 'Lepas foto di sini'
+                            : 'Drag & drop foto ke sini, atau klik untuk pilih file'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-neutral-500 mt-0.5">
+                      Rekomendasi rasio 4:3 (misal 1200 × 900 px, JPG/PNG/WebP)
+                      — foto tampil utuh tanpa zoom/terpotong.
+                    </p>
+                  </div>
+                </div>
+
+                {photoError && (
+                  <p role="alert" className="text-xs font-medium text-red-600">
+                    {photoError}
+                  </p>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                    Atau gunakan Path / URL Foto / Link Google Drive
+                  </label>
+                  {imageDraft.startsWith('data:image/') ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#035E2A]/20 bg-[#F4F7F3] px-3 py-2 text-xs text-[#035E2A]">
+                      <span className="font-medium">
+                        Foto hasil upload siap disimpan (otomatis terkompresi).
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setImageDraft('')}
+                        className="text-[11px] font-semibold underline cursor-pointer"
+                      >
+                        Ganti dengan URL
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <input
+                        type="text"
+                        maxLength={500}
+                        value={imageDraft}
+                        onChange={(e) => {
+                          setImageDraft(e.target.value);
+                          setPhotoError(null);
+                        }}
+                        placeholder="https://drive.google.com/file/d/.../view atau https://..."
+                        className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] placeholder:text-neutral-400 focus:outline-none focus:border-[#0D1917]"
+                      />
+                      {extractGoogleDriveFileId(imageDraft) && (
+                        <p className="text-[11px] text-[#035E2A] mt-1">
+                          Link Google Drive terdeteksi (otomatis dikonversi agar
+                          bisa tampil). Pastikan akses file Drive diset ke
+                          &ldquo;Siapa saja yang memiliki link&rdquo;.
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
 
-              <div className="md:col-span-3">
+              <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">
                   Keterangan Paket
                 </label>
@@ -474,7 +665,7 @@ export default function PackagePricelistPanel({
               </button>
               <button
                 type="submit"
-                disabled={isSaving}
+                disabled={isSaving || isProcessingPhoto}
                 className="px-4 py-2 rounded-lg bg-[#0D1917] text-[#9EFF4D] text-xs font-semibold hover:bg-[#192C28] disabled:opacity-60 cursor-pointer"
               >
                 {isSaving

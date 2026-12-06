@@ -1,4 +1,6 @@
 import {
+  ChangeEvent,
+  DragEvent,
   FormEvent,
   PointerEvent as ReactPointerEvent,
   useCallback,
@@ -7,14 +9,16 @@ import {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUpRight,
   ChevronLeft,
   ChevronRight,
   Clapperboard,
-  ExternalLink,
   Film,
+  ImagePlus,
+  Loader2,
   Lock,
   MoveHorizontal,
   PencilLine,
@@ -29,6 +33,13 @@ import {
   VIDEO_GALLERY_CATEGORIES,
   VideoGalleryCategory,
 } from '../data/cateringData';
+import { formatReadableFirebaseError } from '../firebase';
+import {
+  compressStoryThumbnailFileToDataUrl,
+  extractGoogleDriveFileId,
+  getImageCandidateUrls,
+  normalizeRealpictUrl,
+} from '../lib/imageUtils';
 import {
   EDITORIAL_EASE,
   SECTION_VIEWPORT,
@@ -64,14 +75,19 @@ function extractYouTubeId(url: string): string | null {
       const id = parsed.pathname.split('/').filter(Boolean)[0];
       return id && /^[a-zA-Z0-9_-]{6,20}$/.test(id) ? id : null;
     }
-    if (host === 'youtube.com' || host === 'm.youtube.com') {
+    if (
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'youtube-nocookie.com'
+    ) {
       if (parsed.pathname === '/watch') {
         const v = parsed.searchParams.get('v');
         return v && /^[a-zA-Z0-9_-]{6,20}$/.test(v) ? v : null;
       }
       if (
         parsed.pathname.startsWith('/shorts/') ||
-        parsed.pathname.startsWith('/embed/')
+        parsed.pathname.startsWith('/embed/') ||
+        parsed.pathname.startsWith('/live/')
       ) {
         const id = parsed.pathname.split('/')[2];
         return id && /^[a-zA-Z0-9_-]{6,20}$/.test(id) ? id : null;
@@ -83,17 +99,136 @@ function extractYouTubeId(url: string): string | null {
   return null;
 }
 
+function extractInstagramEmbedUrl(url: string): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (host !== 'instagram.com' && host !== 'instagr.am') return null;
+    const match = parsed.pathname.match(/^\/(reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/i);
+    if (!match?.[2]) return null;
+    const rawKind = match[1].toLowerCase();
+    const kind = rawKind === 'reels' ? 'reel' : rawKind;
+    return `https://www.instagram.com/${kind}/${match[2]}/embed/`;
+  } catch {
+    return null;
+  }
+}
+
+function extractTikTokEmbedUrl(url: string): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (!host.endsWith('tiktok.com')) return null;
+    const match = parsed.pathname.match(/\/video\/(\d{6,})/);
+    if (!match?.[1]) return null;
+    return `https://www.tiktok.com/embed/v2/${match[1]}?autoplay=1`;
+  } catch {
+    return null;
+  }
+}
+
+function extractVimeoEmbedUrl(url: string): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (host !== 'vimeo.com' && host !== 'player.vimeo.com') return null;
+    const match = parsed.pathname.match(/\/(?:video\/)?(\d{5,})/);
+    if (!match?.[1]) return null;
+    return `https://player.vimeo.com/video/${match[1]}?autoplay=1&playsinline=1`;
+  } catch {
+    return null;
+  }
+}
+
 function isDirectVideoFile(url: string): boolean {
   if (!url) return false;
-  if (url.startsWith('/')) {
-    return /\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(url);
+  if (url.startsWith('blob:')) return true;
+  if (url.startsWith('/') && !url.startsWith('//')) {
+    return /\.(mp4|webm|ogg|mov|m4v)(\?.*)?$/i.test(url);
   }
   try {
     const parsed = new URL(url);
-    return /\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(parsed.pathname);
+    return /\.(mp4|webm|ogg|mov|m4v)(\?.*)?$/i.test(parsed.pathname);
   } catch {
     return false;
   }
+}
+
+type ResolvedVideoSource =
+  | { kind: 'empty' }
+  | { kind: 'video'; src: string }
+  | { kind: 'youtube'; ytId: string; embedUrl: string }
+  | { kind: 'drive'; driveId: string; streamUrl: string; previewUrl: string }
+  | { kind: 'iframe'; embedUrl: string }
+  | { kind: 'external-or-video'; src: string };
+
+function resolveInlineVideoSource(rawUrl: string): ResolvedVideoSource {
+  const url = rawUrl.trim();
+  if (!url) return { kind: 'empty' };
+
+  const ytId = extractYouTubeId(url);
+  if (ytId) {
+    return {
+      kind: 'youtube',
+      ytId,
+      embedUrl: `https://www.youtube.com/embed/${ytId}?autoplay=1&rel=0&playsinline=1&modestbranding=1`,
+    };
+  }
+
+  const driveId = extractGoogleDriveFileId(url);
+  if (driveId) {
+    return {
+      kind: 'drive',
+      driveId,
+      streamUrl: `https://drive.google.com/uc?export=download&id=${driveId}`,
+      previewUrl: `https://drive.google.com/file/d/${driveId}/preview?autoplay=1`,
+    };
+  }
+
+  const igEmbed = extractInstagramEmbedUrl(url);
+  if (igEmbed) {
+    return { kind: 'iframe', embedUrl: igEmbed };
+  }
+
+  const ttEmbed = extractTikTokEmbedUrl(url);
+  if (ttEmbed) {
+    return { kind: 'iframe', embedUrl: ttEmbed };
+  }
+
+  const vimeoEmbed = extractVimeoEmbedUrl(url);
+  if (vimeoEmbed) {
+    return { kind: 'iframe', embedUrl: vimeoEmbed };
+  }
+
+  if (isDirectVideoFile(url)) {
+    return { kind: 'video', src: url };
+  }
+
+  return { kind: 'external-or-video', src: url };
+}
+
+function getCardThumbnailCandidates(video: FoodGalleryVideoItem): string[] {
+  if (video.thumbnailUrl.trim()) {
+    return getImageCandidateUrls(video.thumbnailUrl);
+  }
+  const ytId = extractYouTubeId(video.videoUrl);
+  if (ytId) {
+    return [
+      `https://img.youtube.com/vi/${ytId}/maxresdefault.jpg`,
+      `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`,
+    ];
+  }
+  const driveId = extractGoogleDriveFileId(video.videoUrl);
+  if (driveId) {
+    return [
+      `https://drive.google.com/thumbnail?id=${driveId}&sz=w1000`,
+      `https://lh3.googleusercontent.com/d/${driveId}=w1000`,
+    ];
+  }
+  return [];
 }
 
 function CategoryReelBackdrop({
@@ -103,38 +238,54 @@ function CategoryReelBackdrop({
   category: VideoGalleryCategory;
   isFocused: boolean;
 }) {
+  const isHealthyDrink =
+    category === 'Paket Funhealthy' || category === 'Paket Freshealthy';
+  const isBowlOrDiet = category === 'Paket Diet' || isHealthyDrink;
+  const isFamilyOrBig =
+    category === 'Paket Fampack' || category === 'Paket Bigsize';
+
   return (
-    <div className="absolute inset-0 overflow-hidden bg-gradient-to-br from-[#F7F9F8] via-[#F2F5F3] to-[#E9EFEA]">
-      {/* Category-specific minimalist culinary line illustration */}
+    <div className="absolute inset-0 overflow-hidden bg-gradient-to-br from-[#F7F9F8] via-[#F2F5F3] to-[#E8EFE9]">
       <div
         className={`absolute inset-0 flex items-center justify-center pointer-events-none transition-transform duration-500 ${
           isFocused ? 'scale-[1.03]' : 'scale-100'
         }`}
       >
-        {category === 'Menu Harian' && (
+        {isBowlOrDiet ? (
           <svg
-            viewBox="0 0 220 220"
-            className="w-40 h-40 text-[#035E2A]/20"
+            viewBox="0 0 220 260"
+            className="w-40 h-48 text-[#035E2A]/20"
             fill="none"
             aria-hidden="true"
           >
             <circle
               cx="110"
-              cy="115"
-              r="64"
+              cy="134"
+              r="58"
               stroke="currentColor"
-              strokeWidth="1.5"
+              strokeWidth="1.6"
               strokeDasharray="6 5"
             />
             <circle
               cx="110"
-              cy="115"
-              r="46"
+              cy="134"
+              r="42"
               stroke="currentColor"
-              strokeWidth="1.4"
+              strokeWidth="1.5"
             />
+            {isHealthyDrink && (
+              <rect
+                x="146"
+                y="62"
+                width="26"
+                height="46"
+                rx="7"
+                stroke="currentColor"
+                strokeWidth="1.6"
+              />
+            )}
             <motion.path
-              d="M84 56C84 44 92 40 92 28"
+              d="M92 66C92 54 100 50 100 38"
               stroke="currentColor"
               strokeWidth="2"
               strokeLinecap="round"
@@ -142,7 +293,7 @@ function CategoryReelBackdrop({
               transition={{ duration: 2.8, repeat: Infinity, ease: 'easeInOut' }}
             />
             <motion.path
-              d="M110 52C110 38 118 34 118 22"
+              d="M116 62C116 48 124 44 124 32"
               stroke="currentColor"
               strokeWidth="2"
               strokeLinecap="round"
@@ -154,145 +305,144 @@ function CategoryReelBackdrop({
                 delay: 0.4,
               }}
             />
-            <motion.path
-              d="M136 56C136 44 144 40 144 28"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              animate={{ y: [0, -5, 0], opacity: [0.35, 0.85, 0.35] }}
-              transition={{
-                duration: 2.6,
-                repeat: Infinity,
-                ease: 'easeInOut',
-                delay: 0.8,
-              }}
-            />
           </svg>
-        )}
-
-        {category === 'Proses Masak' && (
+        ) : isFamilyOrBig ? (
           <svg
-            viewBox="0 0 220 220"
-            className="w-40 h-40 text-[#035E2A]/20"
-            fill="none"
-            aria-hidden="true"
-          >
-            <path
-              d="M52 128C52 154 78 168 110 168C142 168 168 154 168 128H52Z"
-              stroke="currentColor"
-              strokeWidth="1.8"
-            />
-            <path
-              d="M168 128L192 114"
-              stroke="currentColor"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            />
-            <motion.circle
-              cx="92"
-              cy="98"
-              r="7"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              animate={{ y: [0, -8, 0], opacity: [0.4, 0.9, 0.4] }}
-              transition={{ duration: 2.4, repeat: Infinity, ease: 'easeInOut' }}
-            />
-            <motion.circle
-              cx="124"
-              cy="92"
-              r="5"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              animate={{ y: [0, -10, 0], opacity: [0.3, 0.85, 0.3] }}
-              transition={{
-                duration: 2.9,
-                repeat: Infinity,
-                ease: 'easeInOut',
-                delay: 0.5,
-              }}
-            />
-          </svg>
-        )}
-
-        {category === 'Packing Higienis' && (
-          <svg
-            viewBox="0 0 220 220"
-            className="w-40 h-40 text-[#035E2A]/20"
+            viewBox="0 0 220 260"
+            className="w-40 h-48 text-[#035E2A]/20"
             fill="none"
             aria-hidden="true"
           >
             <rect
-              x="54"
-              y="68"
-              width="112"
-              height="84"
-              rx="14"
+              x="46"
+              y="88"
+              width="128"
+              height="92"
+              rx="16"
               stroke="currentColor"
               strokeWidth="1.8"
             />
             <line
               x1="110"
-              y1="68"
+              y1="88"
               x2="110"
-              y2="152"
+              y2="180"
               stroke="currentColor"
               strokeWidth="1.4"
               strokeDasharray="4 4"
             />
             <line
-              x1="54"
-              y1="110"
-              x2="166"
-              y2="110"
+              x1="46"
+              y1="134"
+              x2="174"
+              y2="134"
               stroke="currentColor"
               strokeWidth="1.4"
               strokeDasharray="4 4"
             />
             <motion.rect
-              x="64"
-              y="78"
-              width="36"
-              height="22"
+              x="58"
+              y="100"
+              width="40"
+              height="24"
               rx="6"
               stroke="currentColor"
-              strokeWidth="1.4"
-              animate={{ scale: [1, 1.04, 1] }}
-              transition={{ duration: 3.2, repeat: Infinity, ease: 'easeInOut' }}
-              style={{ transformOrigin: '82px 89px' }}
+              strokeWidth="1.5"
+              animate={{ scale: [1, 1.05, 1] }}
+              transition={{ duration: 3.0, repeat: Infinity, ease: 'easeInOut' }}
+              style={{ transformOrigin: '78px 112px' }}
             />
           </svg>
-        )}
-
-        {category === 'Pengantaran' && (
+        ) : (
           <svg
-            viewBox="0 0 220 220"
-            className="w-40 h-40 text-[#035E2A]/20"
+            viewBox="0 0 220 260"
+            className="w-40 h-48 text-[#035E2A]/20"
             fill="none"
             aria-hidden="true"
           >
-            <path
-              d="M42 142C72 96 102 152 132 104C152 74 172 92 184 78"
+            <rect
+              x="56"
+              y="92"
+              width="108"
+              height="84"
+              rx="16"
               stroke="currentColor"
-              strokeWidth="2"
-              strokeDasharray="5 5"
-              strokeLinecap="round"
+              strokeWidth="1.7"
             />
-            <circle cx="42" cy="142" r="5" fill="currentColor" />
-            <motion.circle
-              cx="184"
-              cy="78"
-              r="7"
+            <circle
+              cx="92"
+              cy="134"
+              r="22"
+              stroke="currentColor"
+              strokeWidth="1.5"
+            />
+            <rect
+              x="124"
+              y="112"
+              width="26"
+              height="44"
+              rx="7"
+              stroke="currentColor"
+              strokeWidth="1.4"
+            />
+            <motion.path
+              d="M110 74C110 62 118 58 118 46"
               stroke="currentColor"
               strokeWidth="2"
-              animate={{ scale: [1, 1.35, 1], opacity: [0.9, 0.35, 0.9] }}
-              transition={{ duration: 2.2, repeat: Infinity, ease: 'easeInOut' }}
-              style={{ transformOrigin: '184px 78px' }}
+              strokeLinecap="round"
+              animate={{ y: [0, -5, 0], opacity: [0.4, 0.9, 0.4] }}
+              transition={{ duration: 2.7, repeat: Infinity, ease: 'easeInOut' }}
             />
           </svg>
         )}
       </div>
     </div>
   );
+}
+
+function CardThumbnailVisual({
+  video,
+  isFocused,
+}: {
+  video: FoodGalleryVideoItem;
+  isFocused: boolean;
+}) {
+  const candidates = useMemo(() => getCardThumbnailCandidates(video), [video]);
+  const [candIdx, setCandIdx] = useState(0);
+  const directMp4 = isDirectVideoFile(video.videoUrl);
+
+  useEffect(() => {
+    setCandIdx(0);
+  }, [video.id, video.thumbnailUrl, video.videoUrl]);
+
+  const activeThumb = candIdx < candidates.length ? candidates[candIdx] : '';
+
+  if (activeThumb) {
+    return (
+      <img
+        src={activeThumb}
+        alt={video.title}
+        referrerPolicy="no-referrer"
+        loading="lazy"
+        onError={() => setCandIdx((prev) => prev + 1)}
+        className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
+      />
+    );
+  }
+
+  if (directMp4) {
+    return (
+      <video
+        src={video.videoUrl}
+        muted
+        playsInline
+        preload="metadata"
+        className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
+      />
+    );
+  }
+
+  return <CategoryReelBackdrop category={video.category} isFocused={isFocused} />;
 }
 
 export default function FoodGallerySection({
@@ -309,6 +459,12 @@ export default function FoodGallerySection({
     videos[0]?.id ?? ''
   );
   const [modalVideoId, setModalVideoId] = useState<string | null>(null);
+  const [expandedCardIds, setExpandedCardIds] = useState<
+    Record<string, boolean>
+  >({});
+
+  // Fallback playback mode inside popup when direct stream URL fails / blocks HTML5 <video>
+  const [fallbackToIframe, setFallbackToIframe] = useState(false);
 
   // Horizontal carousel refs & drag state
   const carouselRef = useRef<HTMLDivElement | null>(null);
@@ -329,8 +485,7 @@ export default function FoodGallerySection({
   const [titleDraft, setTitleDraft] = useState('');
   const [captionDraft, setCaptionDraft] = useState('');
   const [categoryDraft, setCategoryDraft] =
-    useState<VideoGalleryCategory>('Menu Harian');
-  const [durationDraft, setDurationDraft] = useState('00:30');
+    useState<VideoGalleryCategory>('Paket Reguler');
   const [packageTagDraft, setPackageTagDraft] = useState('Paket Reguler');
   const [videoUrlDraft, setVideoUrlDraft] = useState('');
   const [thumbnailUrlDraft, setThumbnailUrlDraft] = useState('');
@@ -338,6 +493,16 @@ export default function FoodGallerySection({
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+
+  // Drag-and-drop 9:16 Story thumbnail state
+  const [isDraggingThumb, setIsDraggingThumb] = useState(false);
+  const [isProcessingThumb, setIsProcessingThumb] = useState(false);
+  const [thumbError, setThumbError] = useState<string | null>(null);
+  const thumbFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setFallbackToIframe(false);
+  }, [modalVideoId]);
 
   const filteredVideos = useMemo(() => {
     if (selectedCategory === 'Semua') return videos;
@@ -449,17 +614,68 @@ export default function FoodGallerySection({
     }, 60);
   };
 
+  const handleProcessThumbFile = async (file: File) => {
+    setThumbError(null);
+    setIsProcessingThumb(true);
+    try {
+      const compressedDataUrl = await compressStoryThumbnailFileToDataUrl(file);
+      setThumbnailUrlDraft(compressedDataUrl);
+    } catch (err) {
+      setThumbError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal memproses gambar thumbnail. Gunakan format JPG, PNG, atau WebP.'
+      );
+    } finally {
+      setIsProcessingThumb(false);
+    }
+  };
+
+  const handleThumbDragOver = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!isDraggingThumb) {
+      setIsDraggingThumb(true);
+    }
+  };
+
+  const handleThumbDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setIsDraggingThumb(false);
+  };
+
+  const handleThumbDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setIsDraggingThumb(false);
+    const file = event.dataTransfer.files?.[0];
+    if (file) {
+      void handleProcessThumbFile(file);
+    }
+  };
+
+  const handleThumbInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (file) {
+      void handleProcessThumbFile(file);
+    }
+  };
+
   const openNewVideoForm = () => {
+    const defaultPkg: VideoGalleryCategory =
+      selectedCategory === 'Semua' ? 'Paket Reguler' : selectedCategory;
     setEditingId(null);
     setTitleDraft('');
     setCaptionDraft('');
-    setCategoryDraft('Menu Harian');
-    setDurationDraft('00:30');
-    setPackageTagDraft('Paket Reguler');
+    setCategoryDraft(defaultPkg);
+    setPackageTagDraft(defaultPkg);
     setVideoUrlDraft('');
     setThumbnailUrlDraft('');
     setSortOrderDraft(videos.length);
     setFormError(null);
+    setThumbError(null);
     setIsEditorOpen(true);
   };
 
@@ -468,12 +684,12 @@ export default function FoodGallerySection({
     setTitleDraft(video.title);
     setCaptionDraft(video.caption);
     setCategoryDraft(video.category);
-    setDurationDraft(video.duration);
     setPackageTagDraft(video.packageTag);
     setVideoUrlDraft(video.videoUrl);
     setThumbnailUrlDraft(video.thumbnailUrl);
     setSortOrderDraft(video.sortOrder);
     setFormError(null);
+    setThumbError(null);
     setIsEditorOpen(true);
   };
 
@@ -481,7 +697,7 @@ export default function FoodGallerySection({
     e.preventDefault();
     if (!isAdmin) return;
     if (!titleDraft.trim() || !captionDraft.trim()) {
-      setFormError('Judul dan deskripsi singkat video wajib diisi.');
+      setFormError('Judul dan keterangan video wajib diisi.');
       return;
     }
 
@@ -489,15 +705,17 @@ export default function FoodGallerySection({
       editingId ??
       `vid_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
+    const normalizedThumb = normalizeRealpictUrl(thumbnailUrlDraft.trim());
+
     const payload: FoodGalleryVideoItem = {
       id: generatedId,
       title: titleDraft.trim(),
       caption: captionDraft.trim(),
       category: categoryDraft,
-      duration: durationDraft.trim() || '00:30',
-      packageTag: packageTagDraft.trim() || 'Daily Catering',
+      duration: 'Story',
+      packageTag: packageTagDraft.trim() || categoryDraft,
       videoUrl: videoUrlDraft.trim(),
-      thumbnailUrl: thumbnailUrlDraft.trim(),
+      thumbnailUrl: normalizedThumb,
       sortOrder: Math.max(0, Math.min(9999, Math.round(sortOrderDraft))),
     };
 
@@ -515,7 +733,7 @@ export default function FoodGallerySection({
       setTimeout(() => setSaveNotice(null), 2600);
     } catch (err) {
       setFormError(
-        err instanceof Error ? err.message : 'Gagal menyimpan video galeri.'
+        formatReadableFirebaseError(err, 'Gagal menyimpan video galeri.')
       );
     } finally {
       setIsSaving(false);
@@ -534,26 +752,19 @@ export default function FoodGallerySection({
       setSaveNotice('Video dihapus dari galeri.');
       setTimeout(() => setSaveNotice(null), 2400);
     } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : 'Gagal menghapus video.'
-      );
+      setFormError(formatReadableFirebaseError(err, 'Gagal menghapus video.'));
     } finally {
       setIsSaving(false);
     }
   };
 
-  const modalVideo =
-    videos.find((v) => v.id === modalVideoId) ?? null;
+  const modalVideo = videos.find((v) => v.id === modalVideoId) ?? null;
   const modalVideoIndex = modalVideo
     ? filteredVideos.findIndex((v) => v.id === modalVideo.id)
     : -1;
-
-  const modalYouTubeId = modalVideo
-    ? extractYouTubeId(modalVideo.videoUrl)
-    : null;
-  const modalDirectFile = modalVideo
-    ? isDirectVideoFile(modalVideo.videoUrl)
-    : false;
+  const modalResolved = modalVideo
+    ? resolveInlineVideoSource(modalVideo.videoUrl)
+    : { kind: 'empty' as const };
 
   return (
     <section
@@ -568,7 +779,7 @@ export default function FoodGallerySection({
             className="inline-flex items-center gap-2 text-xs font-medium text-[#035E2A] mb-2"
           >
             <Clapperboard className="w-3.5 h-3.5" />
-            <span>Cuplikan Dapur &amp; Sajian Asli</span>
+            <span>Cuplikan Menu Harian · Format 1080×1920 Story</span>
           </motion.div>
           <motion.h2
             {...elementInProps(0.07, 16)}
@@ -580,7 +791,8 @@ export default function FoodGallerySection({
             {...elementInProps(0.12, 14)}
             className="text-sm sm:text-[15px] text-neutral-500 mt-1.5 sm:mt-2 max-w-xl leading-relaxed"
           >
-            Penyajian menu setiap harinya.
+            Video penyajian menu harian dari ketujuh paket — klik kartu untuk
+            langsung memutar otomatis di popup Story 9:16.
           </motion.p>
         </div>
 
@@ -648,7 +860,7 @@ export default function FoodGallerySection({
         </motion.div>
       </div>
 
-      {/* Category Segmented Filter Tabs */}
+      {/* Category Segmented Filter Tabs (7 Packages) */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
         <motion.div
           variants={GALLERY_TAB_CONTAINER}
@@ -698,7 +910,7 @@ export default function FoodGallerySection({
             className="hidden sm:inline-flex items-center gap-1.5 text-xs text-neutral-500"
           >
             <MoveHorizontal className="w-3.5 h-3.5 text-[#035E2A]" />
-            <span>Geser &amp; klik kartu untuk memutar video</span>
+            <span>Klik kartu untuk putar Story otomatis</span>
           </motion.span>
         )}
       </div>
@@ -730,8 +942,8 @@ export default function FoodGallerySection({
                   )}
                 </div>
                 <p className="text-xs text-neutral-500 mt-0.5">
-                  Tempel link video MP4, YouTube / Shorts, atau path lokal
-                  (contoh: /assets/videos/menu.mp4).
+                  Tempel link video &amp; drag-and-drop foto thumbnail beresolusi
+                  Story 9:16 (1080×1920).
                 </p>
               </div>
               <button
@@ -744,126 +956,204 @@ export default function FoodGallerySection({
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="sm:col-span-2">
-                <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                  Judul Video
-                </label>
-                <input
-                  type="text"
-                  maxLength={100}
-                  required
-                  value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
-                  placeholder="Contoh: Penyajian Ayam Bakar Madu"
-                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                  Kategori
-                </label>
-                <select
-                  value={categoryDraft}
-                  onChange={(e) =>
-                    setCategoryDraft(e.target.value as VideoGalleryCategory)
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
-                >
-                  {VIDEO_GALLERY_CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left Inputs */}
+              <div className="lg:col-span-8 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="sm:col-span-2">
                   <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                    Durasi
+                    Judul Video
                   </label>
                   <input
                     type="text"
-                    maxLength={16}
-                    value={durationDraft}
-                    onChange={(e) => setDurationDraft(e.target.value)}
-                    placeholder="00:28"
-                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs font-mono text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
+                    maxLength={100}
+                    required
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    placeholder="Contoh: Menu Senin — Ayam Bakar Madu"
+                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
                   />
                 </div>
+
                 <div>
                   <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                    Urutan
+                    Kategori Paket
+                  </label>
+                  <select
+                    value={categoryDraft}
+                    onChange={(e) =>
+                      setCategoryDraft(e.target.value as VideoGalleryCategory)
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
+                  >
+                    {VIDEO_GALLERY_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                      Sub-Label / Hari
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={40}
+                      value={packageTagDraft}
+                      onChange={(e) => setPackageTagDraft(e.target.value)}
+                      placeholder="Lunch Senin"
+                      className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                      Urutan
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={9999}
+                      value={sortOrderDraft}
+                      onChange={(e) =>
+                        setSortOrderDraft(Number(e.target.value || 0))
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs font-mono text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
+                    />
+                  </div>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                    URL Video (Google Drive / IG Reels / YouTube Shorts / MP4)
                   </label>
                   <input
-                    type="number"
-                    min={0}
-                    max={9999}
-                    value={sortOrderDraft}
-                    onChange={(e) =>
-                      setSortOrderDraft(Number(e.target.value || 0))
-                    }
-                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs font-mono text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
+                    type="text"
+                    maxLength={500}
+                    value={videoUrlDraft}
+                    onChange={(e) => setVideoUrlDraft(e.target.value)}
+                    placeholder="https://drive.google.com/file/d/... atau https://youtube.com/shorts/..."
+                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-medium text-neutral-600 mb-1">
+                    Keterangan Video
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={240}
+                    required
+                    value={captionDraft}
+                    onChange={(e) => setCaptionDraft(e.target.value)}
+                    placeholder="Jelaskan menu harian yang ditampilkan dalam video Story ini..."
+                    className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-neutral-700 focus:outline-none focus:border-[#0D1917] resize-none"
                   />
                 </div>
               </div>
 
-              <div className="sm:col-span-2">
-                <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                  URL Video (MP4 / YouTube / Shorts / /assets/...)
-                </label>
+              {/* Right Column: Drag & Drop 9:16 Story Thumbnail Uploader */}
+              <div className="lg:col-span-4 flex flex-col gap-2">
+                <div className="flex items-center justify-between">
+                  <label className="block text-[11px] font-medium text-neutral-600">
+                    Thumbnail Video (9:16 Story)
+                  </label>
+                  {thumbnailUrlDraft && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThumbnailUrlDraft('');
+                        setThumbError(null);
+                      }}
+                      className="text-[11px] font-medium text-red-600 hover:underline cursor-pointer"
+                    >
+                      Hapus
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  ref={thumbFileInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleThumbInputChange}
+                  className="hidden"
+                />
+
+                <div
+                  onDragOver={handleThumbDragOver}
+                  onDragLeave={handleThumbDragLeave}
+                  onDrop={handleThumbDrop}
+                  onClick={() => thumbFileInputRef.current?.click()}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      thumbFileInputRef.current?.click();
+                    }
+                  }}
+                  className={`flex-1 rounded-xl border border-dashed p-3 flex items-center gap-3 transition-colors cursor-pointer bg-white ${
+                    isDraggingThumb
+                      ? 'border-[#035E2A] bg-[#F2F7F3]'
+                      : 'border-neutral-300 hover:border-[#0D1917]'
+                  }`}
+                >
+                  {/* 9:16 Live Preview Frame */}
+                  <div className="w-[74px] aspect-[9/16] rounded-lg overflow-hidden bg-[#F4F6F4] border border-neutral-200 shrink-0 flex items-center justify-center relative">
+                    {isProcessingThumb ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#035E2A]" />
+                    ) : thumbnailUrlDraft ? (
+                      <img
+                        src={normalizeRealpictUrl(thumbnailUrlDraft)}
+                        alt="Preview thumbnail"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <ImagePlus className="w-5 h-5 text-neutral-400" />
+                    )}
+                  </div>
+
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-xs font-semibold text-[#0D1917]">
+                      {isDraggingThumb
+                        ? 'Lepas foto di sini'
+                        : 'Drag & drop atau klik pilih foto'}
+                    </p>
+                    <p className="text-[11px] text-neutral-500 leading-relaxed">
+                      Otomatis disesuaikan ke rasio video 9:16 (1080×1920 Story)
+                      JPG/PNG/WebP.
+                    </p>
+                  </div>
+                </div>
+
+                {thumbError && (
+                  <p role="alert" className="text-[11px] text-red-600">
+                    {thumbError}
+                  </p>
+                )}
+
                 <input
                   type="text"
-                  maxLength={500}
-                  value={videoUrlDraft}
-                  onChange={(e) => setVideoUrlDraft(e.target.value)}
-                  placeholder="https://youtube.com/shorts/... atau /assets/videos/reel.mp4"
-                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                  Label Paket
-                </label>
-                <input
-                  type="text"
-                  maxLength={40}
-                  value={packageTagDraft}
-                  onChange={(e) => setPackageTagDraft(e.target.value)}
-                  placeholder="Paket Reguler"
-                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                  URL Thumbnail (Opsional)
-                </label>
-                <input
-                  type="text"
-                  maxLength={500}
-                  value={thumbnailUrlDraft}
-                  onChange={(e) => setThumbnailUrlDraft(e.target.value)}
-                  placeholder="https://... atau kosongkan"
-                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
-                />
-              </div>
-
-              <div className="sm:col-span-2 lg:col-span-4">
-                <label className="block text-[11px] font-medium text-neutral-600 mb-1">
-                  Deskripsi Singkat Video
-                </label>
-                <textarea
-                  rows={2}
-                  maxLength={240}
-                  required
-                  value={captionDraft}
-                  onChange={(e) => setCaptionDraft(e.target.value)}
-                  placeholder="Jelaskan menu atau proses dapur yang ditampilkan dalam video ini..."
-                  className="w-full px-3 py-2 rounded-lg border border-neutral-200 bg-white text-base sm:text-xs text-neutral-700 focus:outline-none focus:border-[#0D1917] resize-none"
+                  maxLength={200000}
+                  value={
+                    thumbnailUrlDraft.startsWith('data:image/')
+                      ? ''
+                      : thumbnailUrlDraft
+                  }
+                  onChange={(e) => {
+                    setThumbError(null);
+                    setThumbnailUrlDraft(e.target.value);
+                  }}
+                  placeholder={
+                    thumbnailUrlDraft.startsWith('data:image/')
+                      ? 'Foto thumbnail terupload siap disimpan'
+                      : 'Atau tempel URL foto thumbnail (opsional)'
+                  }
+                  className="w-full px-3 py-1.5 rounded-lg border border-neutral-200 bg-white text-xs text-[#0D1917] focus:outline-none focus:border-[#0D1917]"
                 />
               </div>
             </div>
@@ -877,7 +1167,7 @@ export default function FoodGallerySection({
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                disabled={isSaving}
+                disabled={isSaving || isProcessingThumb}
                 onClick={() => setIsEditorOpen(false)}
                 className="px-4 py-2 rounded-lg text-xs font-medium text-neutral-600 hover:text-[#0D1917] cursor-pointer"
               >
@@ -885,7 +1175,7 @@ export default function FoodGallerySection({
               </button>
               <button
                 type="submit"
-                disabled={isSaving}
+                disabled={isSaving || isProcessingThumb}
                 className="px-4 py-2 rounded-lg bg-[#0D1917] text-[#9EFF4D] text-xs font-semibold hover:bg-[#192C28] disabled:opacity-60 cursor-pointer"
               >
                 {isSaving
@@ -899,7 +1189,7 @@ export default function FoodGallerySection({
         )}
       </AnimatePresence>
 
-      {/* Single-Row Interactive Swipeable Cinema Reel Carousel */}
+      {/* Single-Row Interactive Swipeable 9:16 Story Reel Carousel */}
       <div className="relative">
         <div
           aria-hidden="true"
@@ -942,17 +1232,17 @@ export default function FoodGallerySection({
             onPointerUp={handlePointerEnd}
             onPointerLeave={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
-            className={`flex flex-nowrap items-stretch gap-5 overflow-x-auto no-scrollbar snap-x snap-mandatory py-2 px-0.5 select-none ${
+            className={`flex flex-nowrap items-start gap-4 sm:gap-5 overflow-x-auto no-scrollbar snap-x snap-mandatory py-2 px-0.5 select-none ${
               isDragging ? 'cursor-grabbing' : 'cursor-grab'
             }`}
           >
             {filteredVideos.map((video) => {
               const isFocused = video.id === activeVideoId;
-              const ytId = extractYouTubeId(video.videoUrl);
-              const directMp4 = isDirectVideoFile(video.videoUrl);
-              const derivedThumb =
-                video.thumbnailUrl ||
-                (ytId ? `https://img.youtube.com/vi/${ytId}/hqdefault.jpg` : '');
+              const isExpanded = Boolean(expandedCardIds[video.id]);
+              const isLongCaption = video.caption.trim().length > 72;
+              const hasMediaPreview =
+                getCardThumbnailCandidates(video).length > 0 ||
+                isDirectVideoFile(video.videoUrl);
 
               return (
                 <motion.div
@@ -963,7 +1253,10 @@ export default function FoodGallerySection({
                   role="button"
                   tabIndex={0}
                   variants={GALLERY_CARD_ITEM}
-                  whileHover={{ y: -4, transition: { duration: 0.18, ease: EDITORIAL_EASE } }}
+                  whileHover={{
+                    y: -4,
+                    transition: { duration: 0.18, ease: EDITORIAL_EASE },
+                  }}
                   onClick={() => {
                     if (dragStateRef.current.hasMoved) return;
                     centerVideoCard(video.id);
@@ -976,42 +1269,23 @@ export default function FoodGallerySection({
                       setModalVideoId(video.id);
                     }
                   }}
-                  className={`group shrink-0 w-[252px] sm:w-[300px] snap-start text-left rounded-2xl overflow-hidden border transition-all flex flex-col bg-white text-[#0D1917] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D1917] ${
+                  className={`group shrink-0 w-[214px] sm:w-[238px] snap-start text-left rounded-2xl overflow-hidden border transition-all flex flex-col bg-white text-[#0D1917] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0D1917] ${
                     isFocused
                       ? 'border-[#0D1917] shadow-md'
                       : 'border-neutral-200 hover:border-neutral-300 shadow-[0_1px_2px_rgba(0,0,0,0.03)]'
                   }`}
                 >
-                  {/* Minimalist Video Frame */}
-                  <div className="p-3 pb-0">
-                    <div className="relative aspect-[4/3] w-full overflow-hidden rounded-xl bg-[#F4F6F4]">
-                      {derivedThumb ? (
-                        <img
-                          src={derivedThumb}
-                          alt={video.title}
-                          className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
-                        />
-                      ) : directMp4 ? (
-                        <video
-                          src={video.videoUrl}
-                          muted
-                          playsInline
-                          preload="metadata"
-                          className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
-                        />
-                      ) : (
-                        <CategoryReelBackdrop
-                          category={video.category}
-                          isFocused={isFocused}
-                        />
-                      )}
+                  {/* 9:16 Instagram Story Reel Frame */}
+                  <div className="p-2.5 pb-0">
+                    <div className="relative aspect-[9/16] w-full overflow-hidden rounded-xl bg-[#F4F6F4]">
+                      <CardThumbnailVisual video={video} isFocused={isFocused} />
 
                       {/* Subtle Scrim */}
                       <div
                         aria-hidden="true"
                         className={`absolute inset-0 transition-opacity duration-300 ${
-                          derivedThumb || directMp4
-                            ? 'bg-gradient-to-t from-black/35 via-transparent to-transparent'
+                          hasMediaPreview
+                            ? 'bg-gradient-to-t from-black/30 via-transparent to-transparent'
                             : 'bg-black/0 group-hover:bg-black/5'
                         }`}
                       />
@@ -1022,37 +1296,54 @@ export default function FoodGallerySection({
                           <Play className="w-4 h-4 fill-current translate-x-0.5" />
                         </span>
                       </div>
-
-                      {/* Clean Duration Badge */}
-                      <span className="absolute bottom-2.5 right-2.5 z-10 text-[11px] font-medium text-white bg-black/60 backdrop-blur-xs px-2 py-0.5 rounded-md tabular-nums">
-                        {video.duration}
-                      </span>
                     </div>
                   </div>
 
                   {/* Minimalist Editorial Caption Body */}
-                  <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
+                  <div className="p-3.5 sm:p-4 flex-1 flex flex-col justify-between gap-3">
                     <div>
                       <span className="block text-[11px] font-medium text-[#035E2A] mb-1 truncate">
                         {video.category}
-                        {video.packageTag ? ` · ${video.packageTag}` : ''}
+                        {video.packageTag &&
+                        video.packageTag !== video.category
+                          ? ` · ${video.packageTag}`
+                          : ''}
                       </span>
-                      <h3 className="text-[15px] font-semibold text-[#0D1917] leading-snug group-hover:text-[#035E2A] transition-colors">
+                      <h3 className="text-[14px] font-semibold text-[#0D1917] leading-snug group-hover:text-[#035E2A] transition-colors">
                         {video.title}
                       </h3>
-                      <p className="text-xs text-neutral-500 mt-1.5 leading-relaxed line-clamp-2">
+                      <p
+                        className={`text-xs text-neutral-500 mt-1.5 leading-relaxed ${
+                          isExpanded ? '' : 'line-clamp-2'
+                        }`}
+                      >
                         {video.caption}
                       </p>
+                      {isLongCaption && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedCardIds((prev) => ({
+                              ...prev,
+                              [video.id]: !prev[video.id],
+                            }));
+                          }}
+                          className="mt-1 text-[11px] font-semibold text-[#035E2A] hover:underline cursor-pointer"
+                        >
+                          {isExpanded ? 'Ringkas' : 'Selengkapnya'}
+                        </button>
+                      )}
                     </div>
 
-                    <div className="pt-3 border-t border-neutral-100 flex items-center justify-between gap-2">
+                    <div className="pt-2.5 border-t border-neutral-100 flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-[#0D1917] group-hover:text-[#035E2A] transition-colors">
-                        <span>Putar Video</span>
+                        <span>Putar Story</span>
                         <ArrowUpRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
                       </span>
 
                       {isAdmin && (
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1121,173 +1412,211 @@ export default function FoodGallerySection({
         </motion.div>
       )}
 
-      {/* Cinema Video Player Lightbox Modal */}
-      <AnimatePresence>
-        {modalVideo && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            onClick={() => setModalVideoId(null)}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Pemutar Video: ${modalVideo.title}`}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 sm:p-6"
-          >
-            <motion.div
-              initial={{ opacity: 0, y: 24, scale: 0.96 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 16, scale: 0.96 }}
-              transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-3xl rounded-2xl bg-white text-[#0D1917] border border-neutral-200 overflow-hidden shadow-2xl"
-            >
-              {/* Modal Top Bar */}
-              <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-neutral-200">
-                <div className="min-w-0">
-                  <span className="block text-[11px] font-medium text-[#035E2A]">
-                    {modalVideo.category}
-                    {modalVideo.packageTag ? ` · ${modalVideo.packageTag}` : ''}
-                    {' · '}
-                    <span className="tabular-nums">{modalVideo.duration}</span>
-                  </span>
-                  <h3 className="text-base sm:text-lg font-semibold text-[#0D1917] truncate mt-0.5">
-                    {modalVideo.title}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setModalVideoId(null)}
-                  aria-label="Tutup pemutar video"
-                  className="w-8 h-8 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[#0D1917] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+      {/* In-Web 1080×1920 (9:16 Instagram Story) Autoplay Popup Modal */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {modalVideo && (
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.2 }}
+                onClick={() => setModalVideoId(null)}
+                role="dialog"
+                aria-modal="true"
+                aria-label={`Pemutar Story: ${modalVideo.title}`}
+                className="fixed inset-0 z-[70] flex items-center justify-center bg-black/82 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+              >
+                <motion.div
+                  initial={{ opacity: 0, y: 20, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 12, scale: 0.96 }}
+                  transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex flex-col items-center w-full max-w-[410px] my-auto"
                 >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+                  {/* Compact Story Header */}
+                  <div className="w-full flex items-start justify-between gap-3 px-1 pb-2.5 text-white">
+                    <div className="min-w-0">
+                      <span className="block text-[11px] font-medium text-[#9EFF4D]">
+                        {modalVideo.category}
+                        {modalVideo.packageTag &&
+                        modalVideo.packageTag !== modalVideo.category
+                          ? ` · ${modalVideo.packageTag}`
+                          : ''}
+                      </span>
+                      <h3 className="text-sm font-semibold text-white leading-snug mt-0.5">
+                        {modalVideo.title}
+                      </h3>
+                    </div>
 
-              {/* Video Stage */}
-              <div className="relative aspect-video bg-[#111312] flex items-center justify-center">
-                {modalDirectFile ? (
-                  <video
-                    key={modalVideo.videoUrl}
-                    src={modalVideo.videoUrl}
-                    controls
-                    autoPlay
-                    playsInline
-                    className="w-full h-full object-contain"
-                  />
-                ) : modalYouTubeId ? (
-                  <iframe
-                    key={modalYouTubeId}
-                    src={`https://www.youtube.com/embed/${modalYouTubeId}?autoplay=1&rel=0`}
-                    title={modalVideo.title}
-                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                    allowFullScreen
-                    className="w-full h-full border-0"
-                  />
-                ) : modalVideo.videoUrl ? (
-                  <div className="p-8 text-center space-y-4 max-w-md">
-                    <Film className="w-10 h-10 text-[#9EFF4D] mx-auto" />
-                    <p className="text-sm font-medium text-white">
-                      Video terhubung ke tautan eksternal
-                    </p>
-                    <p className="text-xs text-neutral-400 break-all">
-                      {modalVideo.videoUrl}
-                    </p>
-                    <a
-                      href={modalVideo.videoUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white hover:bg-neutral-100 text-[#0D1917] text-xs font-semibold transition-colors"
+                    <button
+                      type="button"
+                      onClick={() => setModalVideoId(null)}
+                      aria-label="Tutup pemutar video"
+                      className="w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
                     >
-                      <span>Buka Video</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
+                      <X className="w-4 h-4" />
+                    </button>
                   </div>
-                ) : (
-                  <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center">
-                    <CategoryReelBackdrop
-                      category={modalVideo.category}
-                      isFocused={true}
-                    />
-                    <div className="relative z-10 max-w-md space-y-3">
-                      <div className="w-12 h-12 rounded-full bg-white border border-neutral-200 text-[#035E2A] shadow-xs flex items-center justify-center mx-auto">
-                        <Clapperboard className="w-5 h-5" />
+
+                  {/* 9:16 Instagram Story Stage (1080×1920 Aspect Ratio) */}
+                  <div className="relative h-[min(68vh,640px)] max-w-[calc(100vw-2rem)] aspect-[9/16] rounded-2xl overflow-hidden bg-black border border-white/15 shadow-2xl flex items-center justify-center">
+                    {modalResolved.kind === 'video' ? (
+                      <video
+                        key={modalResolved.src}
+                        src={modalResolved.src}
+                        controls
+                        autoPlay
+                        playsInline
+                        className="w-full h-full object-contain bg-black"
+                      />
+                    ) : modalResolved.kind === 'youtube' ? (
+                      <iframe
+                        key={modalResolved.ytId}
+                        src={modalResolved.embedUrl}
+                        title={modalVideo.title}
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                        allowFullScreen
+                        className="w-full h-full border-0 bg-black"
+                      />
+                    ) : modalResolved.kind === 'drive' ? (
+                      !fallbackToIframe ? (
+                        <video
+                          key={modalResolved.streamUrl}
+                          src={modalResolved.streamUrl}
+                          controls
+                          autoPlay
+                          playsInline
+                          onError={() => setFallbackToIframe(true)}
+                          className="w-full h-full object-contain bg-black"
+                        />
+                      ) : (
+                        <iframe
+                          key={modalResolved.previewUrl}
+                          src={modalResolved.previewUrl}
+                          title={modalVideo.title}
+                          allow="autoplay; fullscreen; encrypted-media"
+                          allowFullScreen
+                          className="w-full h-full border-0 bg-black"
+                        />
+                      )
+                    ) : modalResolved.kind === 'iframe' ? (
+                      <iframe
+                        key={modalResolved.embedUrl}
+                        src={modalResolved.embedUrl}
+                        title={modalVideo.title}
+                        allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                        allowFullScreen
+                        className="w-full h-full border-0 bg-black"
+                      />
+                    ) : modalResolved.kind === 'external-or-video' ? (
+                      !fallbackToIframe ? (
+                        <video
+                          key={modalResolved.src}
+                          src={modalResolved.src}
+                          controls
+                          autoPlay
+                          playsInline
+                          onError={() => setFallbackToIframe(true)}
+                          className="w-full h-full object-contain bg-black"
+                        />
+                      ) : (
+                        <iframe
+                          key={modalResolved.src}
+                          src={modalResolved.src}
+                          title={modalVideo.title}
+                          allow="autoplay; fullscreen; encrypted-media"
+                          allowFullScreen
+                          className="w-full h-full border-0 bg-black"
+                        />
+                      )
+                    ) : (
+                      <div className="relative w-full h-full flex flex-col items-center justify-center p-6 text-center">
+                        <CategoryReelBackdrop
+                          category={modalVideo.category}
+                          isFocused={true}
+                        />
+                        <div className="relative z-10 max-w-xs space-y-3">
+                          <div className="w-12 h-12 rounded-full bg-white border border-neutral-200 text-[#035E2A] shadow-xs flex items-center justify-center mx-auto">
+                            <Clapperboard className="w-5 h-5" />
+                          </div>
+                          <h4 className="text-sm font-semibold text-[#0D1917]">
+                            Slot Video {modalVideo.category}
+                          </h4>
+                          <p className="text-xs text-neutral-600 leading-relaxed">
+                            {modalVideo.caption}
+                          </p>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const target = modalVideo;
+                                setModalVideoId(null);
+                                openEditVideoForm(target);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0D1917] text-white text-xs font-semibold cursor-pointer hover:bg-[#192C28] transition-colors"
+                            >
+                              <PencilLine className="w-3.5 h-3.5" />
+                              <span>Tempel URL Video Sekarang</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <h4 className="text-sm sm:text-base font-semibold text-[#0D1917]">
-                        Slot Video Siap Diisi Manual
-                      </h4>
-                      <p className="text-xs text-neutral-600 leading-relaxed">
-                        {modalVideo.caption}
-                      </p>
-                      {isAdmin && (
+                    )}
+                  </div>
+
+                  {/* Full Story Caption + Prev/Next Bar (Unclipped) */}
+                  <div className="w-full pt-3 px-1 flex items-start justify-between gap-3 text-white">
+                    <p className="text-xs text-neutral-200 leading-relaxed flex-1 max-h-28 overflow-y-auto pr-1">
+                      {modalVideo.caption}
+                    </p>
+
+                    {filteredVideos.length > 1 && (
+                      <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
                         <button
                           type="button"
                           onClick={() => {
-                            const target = modalVideo;
-                            setModalVideoId(null);
-                            openEditVideoForm(target);
+                            const prevIdx =
+                              (modalVideoIndex - 1 + filteredVideos.length) %
+                              filteredVideos.length;
+                            const prev = filteredVideos[prevIdx];
+                            if (prev) {
+                              setModalVideoId(prev.id);
+                              setActiveVideoId(prev.id);
+                            }
                           }}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0D1917] text-white text-xs font-semibold cursor-pointer hover:bg-[#192C28] transition-colors"
+                          aria-label="Story sebelumnya"
+                          className="w-8 h-8 rounded-full bg-white/12 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer transition-colors"
                         >
-                          <PencilLine className="w-3.5 h-3.5" />
-                          <span>Tempel URL Video Sekarang</span>
+                          <ChevronLeft className="w-4 h-4" />
                         </button>
-                      )}
-                    </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextIdx =
+                              (modalVideoIndex + 1) % filteredVideos.length;
+                            const next = filteredVideos[nextIdx];
+                            if (next) {
+                              setModalVideoId(next.id);
+                              setActiveVideoId(next.id);
+                            }
+                          }}
+                          aria-label="Story berikutnya"
+                          className="w-8 h-8 rounded-full bg-[#9EFF4D] hover:bg-[#b5ff73] text-[#0D1917] flex items-center justify-center cursor-pointer transition-colors"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-
-              {/* Modal Footer Description + Prev/Next */}
-              <div className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-t border-neutral-200 bg-white">
-                <p className="text-xs text-neutral-600 leading-relaxed max-w-xl">
-                  {modalVideo.caption}
-                </p>
-
-                {filteredVideos.length > 1 && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const prevIdx =
-                          (modalVideoIndex - 1 + filteredVideos.length) %
-                          filteredVideos.length;
-                        const prev = filteredVideos[prevIdx];
-                        if (prev) {
-                          setModalVideoId(prev.id);
-                          setActiveVideoId(prev.id);
-                        }
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-[#F7F9F8] hover:bg-neutral-200 border border-neutral-200 text-xs font-medium text-[#0D1917] flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      <ChevronLeft className="w-3.5 h-3.5" />
-                      <span>Prev</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const nextIdx =
-                          (modalVideoIndex + 1) % filteredVideos.length;
-                        const next = filteredVideos[nextIdx];
-                        if (next) {
-                          setModalVideoId(next.id);
-                          setActiveVideoId(next.id);
-                        }
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-[#0D1917] hover:bg-[#192C28] text-xs font-semibold text-white flex items-center gap-1 cursor-pointer transition-colors"
-                    >
-                      <span>Next</span>
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-              </div>
-            </motion.div>
-          </motion.div>
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
         )}
-      </AnimatePresence>
     </section>
   );
 }

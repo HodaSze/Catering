@@ -41,7 +41,7 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerifiedUser() && (
-        (request.auth.token.email is string && request.auth.token.email.lower() == 'nchuda123@gmail.com') ||
+        (request.auth.token.email is string && request.auth.token.email.lower() == 'dailycateringjogja@gmail.com') ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         hasVerifiedEmailInvite()
       );
@@ -149,7 +149,7 @@ service cloud.firestore {
         data.summary.size() >= 1 &&
         data.summary.size() <= 300 &&
         data.image is string &&
-        data.image.size() <= 500 &&
+        data.image.size() <= 200000 &&
         isValidTierPrices(data.reusable) &&
         isValidTierPrices(data.disposable) &&
         data.updatedBy is string &&
@@ -202,7 +202,15 @@ service cloud.firestore {
         data.caption.size() <= 240 &&
         data.category is string &&
         data.category.size() <= 32 &&
-        data.category in ['Menu Harian', 'Proses Masak', 'Packing Higienis', 'Pengantaran'] &&
+        data.category in [
+          'Paket Reguler',
+          'Paket Funsize',
+          'Paket Bigsize',
+          'Paket Fampack',
+          'Paket Diet',
+          'Paket Funhealthy',
+          'Paket Freshealthy'
+        ] &&
         data.duration is string &&
         data.duration.size() >= 1 &&
         data.duration.size() <= 16 &&
@@ -211,7 +219,7 @@ service cloud.firestore {
         data.videoUrl is string &&
         data.videoUrl.size() <= 500 &&
         data.thumbnailUrl is string &&
-        data.thumbnailUrl.size() <= 500 &&
+        data.thumbnailUrl.size() <= 200000 &&
         data.sortOrder is int &&
         data.sortOrder >= 0 &&
         data.sortOrder <= 9999 &&
